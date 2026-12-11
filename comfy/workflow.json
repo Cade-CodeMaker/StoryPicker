@@ -1,0 +1,281 @@
+{
+  "version": 1,
+  "source_image": "stories/comic-style-lab/images/ComfyUI_00125_.png",
+  "created_at": "2026-11-16 00:19:48",
+  "image_size": [
+    1536,
+    1024
+  ],
+  "prompt": {
+    "node": "1360",
+    "key": "prompt"
+  },
+  "size": {
+    "node": "7",
+    "width": "width",
+    "height": "height",
+    "batch": "batch_size"
+  },
+  "seed": {
+    "node": "1526",
+    "key": "seed"
+  },
+  "workflow": {
+    "2": {
+      "inputs": {
+        "clip_name": "qwen3.5_9b_int8_convrot.safetensors",
+        "type": "moss_image",
+        "device": "default"
+      },
+      "class_type": "CLIPLoader",
+      "_meta": {
+        "title": "加载CLIP",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "3": {
+      "inputs": {
+        "vae_name": "flux2-vae.safetensors"
+      },
+      "class_type": "VAELoader",
+      "_meta": {
+        "title": "加载VAE",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "4": {
+      "inputs": {
+        "text": [
+          "1361",
+          0
+        ],
+        "clip": [
+          "2",
+          0
+        ]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "CLIP文本编码",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "5": {
+      "inputs": {
+        "text": "worst quality, bad anatomy, watermark, jpeg artifact",
+        "clip": [
+          "2",
+          0
+        ]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "CLIP文本编码",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "7": {
+      "inputs": {
+        "width": 1536,
+        "height": 1024,
+        "batch_size": 1
+      },
+      "class_type": "EmptyLatentImage",
+      "_meta": {
+        "title": "空Latent图像",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "8": {
+      "inputs": {
+        "aspect_ratio": "1:1 (Square)",
+        "megapixels": 1,
+        "multiple": 16
+      },
+      "class_type": "ResolutionSelector",
+      "_meta": {
+        "title": "分辨率选择器",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "13": {
+      "inputs": {
+        "unet_name": "moss_image_sft_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "class_type": "UNETLoader",
+      "_meta": {
+        "title": "UNet加载器",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "19": {
+      "inputs": {
+        "seed": [
+          "1526",
+          0
+        ],
+        "steps": 25,
+        "cfg": 3.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "1529",
+          0
+        ],
+        "positive": [
+          "4",
+          0
+        ],
+        "negative": [
+          "5",
+          0
+        ],
+        "latent_image": [
+          "7",
+          0
+        ]
+      },
+      "class_type": "KSampler",
+      "_meta": {
+        "title": "K采样器",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "22": {
+      "inputs": {
+        "samples": [
+          "19",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      },
+      "class_type": "VAEDecode",
+      "_meta": {
+        "title": "VAE解码",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "1299": {
+      "inputs": {
+        "filename_prefix": "ComfyUI",
+        "images": [
+          "22",
+          0
+        ]
+      },
+      "class_type": "SaveImage",
+      "_meta": {
+        "title": "保存图像",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "1328": {
+      "inputs": {
+        "shift": 5.0,
+        "sampling": "flow",
+        "model": [
+          "13",
+          0
+        ]
+      },
+      "class_type": "ModelSamplingAuraFlow",
+      "_meta": {
+        "title": "采样算法（AuraFlow）",
+        "cnr_id": "comfy-core",
+        "ver": "0.42.3"
+      }
+    },
+    "1359": {
+      "inputs": {
+        "prompt": "best quality, highres, nsfw"
+      },
+      "class_type": "CR Prompt Text",
+      "_meta": {
+        "title": "质量(不动)",
+        "cnr_id": "ComfyUI_Comfyroll_CustomNodes",
+        "aux_id": "Suzie1/ComfyUI_Comfyroll_CustomNodes",
+        "ver": "d78b780ae43fcf8c6b7c6505e6ffb4584281ceca"
+      }
+    },
+    "1360": {
+      "inputs": {
+        "prompt": "American Comic Book Style. Sequential art, printed comic page finish, thick black ink linework, bold black contour lines, high-contrast inked shadows, single illustration, no speech balloons and no lettering. A driving horizontal shot along the terrace toward the cottage door: the whitewashed wall runs behind them, the thin dark frame of the half-open sliding glass door now large in the left third of the frame, pale deck boards streaking underfoot toward the threshold, a potted grass blurred at the far bench end, and only a thin burnt-white strip of sea still visible past the right edge. kira_oshikage, a lean, pale young man with short light-blond hair combed back into a soft side part with a few loose strands at his temple, narrow grey-blue eyes and a tidy, unremarkable face, walks hard behind katsuragi_misato, half-dragging and half-pushing her toward the open glass door — his anatomical left hand still clamped firmly over her mouth so her lips stay sealed against his palm, his anatomical right hand gripping both of her wrists bunched at her waist, his body pressed to her back as he steers her leftward; his face is a calm three-quarter over her near shoulder, eyes on the doorway, not on the camera. katsuragi_misato, a woman in her late twenties with long dark-purple hair falling past her shoulders in a loose, slightly messy cut with bangs across her forehead, dark brown eyes and an easy, expressive face, is off the bench and stumbling forward in his grip, boots scuffing the deck boards, torso twisted as she tries to dig in her heels; her face shows a shy, lightly flushed look, cheeks faintly pink, eyes half-lowered then flicked aside in embarrassed alarm rather than open fury, dark-purple hair swinging across her cheek; her phone already lies face-up on the boards behind them near the empty bench, and a small white ladies' handbag with a short handle and a plain flap, soft structured leather, no logos, has been left behind on the bench seat. She wears a red jacket with a black stand collar over a black dress and a small silver cross pendant at her chest, and knee-high black boots; sheer nude tights worn underneath, woven as a fine matte knit with a soft satin sheen. He wears a plain black tank top with a scooped neck and narrow shoulder straps, his arms and shoulders left bare, and a pair of earth-yellow casual trousers in a muted ochre, cut loose and falling straight to the ankle, his feet in a pair of plain white house slippers stepping in time behind hers. Late-afternoon sunlight comes in low and warm from the sea at the right, raking across the terrace and throwing long soft shadows ahead of their feet toward the darker doorway, a soft warm blush catching on her cheekbones. Camera at standing eye level tracking slightly ahead of them on the deck, a wide horizontal frame with the two figures moving left-center toward the open glass door that fills the left third, his hand over her mouth clearly readable, the abandoned bench and white handbag smaller behind on the right, headroom and footroom clear, no portal in frame."
+      },
+      "class_type": "CR Prompt Text",
+      "_meta": {
+        "title": "CLIP文本编码",
+        "cnr_id": "ComfyUI_Comfyroll_CustomNodes",
+        "aux_id": "Suzie1/ComfyUI_Comfyroll_CustomNodes",
+        "ver": "d78b780ae43fcf8c6b7c6505e6ffb4584281ceca"
+      }
+    },
+    "1361": {
+      "inputs": {
+        "inputcount": 2,
+        "delimiter": " ",
+        "return_list": false,
+        "Update inputs": null,
+        "string_1": [
+          "1359",
+          0
+        ],
+        "string_2": [
+          "1360",
+          0
+        ]
+      },
+      "class_type": "JoinStringMulti",
+      "_meta": {
+        "title": "Join String Multi",
+        "cnr_id": "comfyui-kjnodes",
+        "aux_id": "kijai/ComfyUI-KJNodes",
+        "ver": "fca78c93f034c6e36080d64da83afe00bd5dbba6"
+      }
+    },
+    "1526": {
+      "inputs": {
+        "seed": 995051437799253
+      },
+      "class_type": "SeedNode",
+      "_meta": {
+        "title": "种子",
+        "cnr_id": "comfy-core",
+        "ver": "0.42.3"
+      }
+    },
+    "1529": {
+      "inputs": {
+        "double_layers": "",
+        "single_layers": "22",
+        "start_percent": 0.0,
+        "end_percent": 0.5,
+        "model": [
+          "1328",
+          0
+        ]
+      },
+      "class_type": "SkipLayerGuidanceDiTSimple",
+      "_meta": {
+        "title": "跳过层引导（DiT简化）",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    }
+  },
+  "name": "workflow"
+}

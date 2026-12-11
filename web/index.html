@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>故事工作台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f6fd0'/%3E%3Cpath d='M9 8h10a5 5 0 0 1 0 10H9z' fill='%23fff'/%3E%3Cpath d='M9 18h11v6H9z' fill='%237fb3ff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">◧</div>
+      <div class="brand-text">
+        <h1>故事工作台</h1>
+        <p id="paths">读取中…</p>
+      </div>
+    </div>
+
+    <div class="story-switch">
+      <select id="story-select" class="select story-select" aria-label="打开或切换故事"
+              title="选择故事会打开或切换到对应标签页"></select>
+      <button class="btn ghost tiny" data-act="manage-stories">管理</button>
+    </div>
+
+    <div id="stats" class="stats"></div>
+
+    <div class="actions">
+      <button type="button" id="comfy-connection" class="btn ghost comfy-connection"
+              data-act="comfy-port" aria-haspopup="dialog" title="修改 ComfyUI 端口">ComfyUI 端口</button>
+      <div id="comfy-switch" class="comfy-switch" hidden>
+        <span class="comfy-switch-label">工作流</span>
+        <select id="comfy-profile" class="select comfy-profile" aria-label="ComfyUI 工作流"></select>
+      </div>
+      <button class="btn ghost" data-act="rescan">重新扫描</button>
+      <button class="btn ghost" data-act="reveal">定稿目录</button>
+      <button class="btn primary" data-act="export">导出定稿</button>
+    </div>
+  </header>
+
+  <div id="story-tabs" class="story-tabs" role="tablist" aria-label="打开的故事"></div>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div id="shot-tools" class="side-tools">
+        <div class="search-wrap">
+          <input id="search" type="search" placeholder="搜索镜头编号 / 标题…" autocomplete="off">
+        </div>
+        <label class="check">
+          <input id="only-unpicked" type="checkbox">
+          只看未定稿
+        </label>
+        <div class="side-actions">
+          <button class="btn tiny ghost" data-act="select-all-shots">全选</button>
+          <span id="batch-count" class="batch-count"></span>
+        </div>
+        <div id="batch-bar" class="batch-bar" hidden>
+          <button class="btn tiny primary" data-act="batch-generate">生成所选</button>
+          <button class="btn tiny ghost" data-act="batch-clear">清除</button>
+        </div>
+      </div>
+
+      <div id="anchor-tools" class="side-tools" hidden>
+        <button class="btn primary side-add" data-act="anchor-add">＋ 新增锚点</button>
+        <input id="anchor-search" class="input" placeholder="搜索锚点标题 / 正文…" autocomplete="off">
+      </div>
+
+      <nav id="shot-list" class="shot-list"></nav>
+      <nav id="anchor-list" class="anchor-nav" hidden></nav>
+      <nav id="know-list" class="know-list" hidden></nav>
+
+      <div id="side-empty" class="side-empty" hidden></div>
+      <div id="side-foot" class="sidebar-foot"></div>
+    </aside>
+
+    <main class="main">
+      <div class="tabs">
+        <button class="tab active" data-act="tab" data-tab="shots">按镜头</button>
+        <button class="tab" data-act="tab" data-tab="tray">未匹配 <span id="tray-count" class="pill">0</span></button>
+        <button class="tab" data-act="tab" data-tab="anchors">锚点 <span id="anchor-count" class="pill">0</span></button>
+        <button class="tab" data-act="tab" data-tab="export">导出</button>
+        <button class="tab" data-act="tab" data-tab="knowledge">知识库</button>
+        <div class="spacer"></div>
+        <span id="hint" class="hint"></span>
+      </div>
+      <section id="view" class="view"></section>
+    </main>
+  </div>
+
+  <div id="size-pop" class="size-pop" hidden></div>
+  <div id="lightbox" class="lightbox" hidden></div>
+  <div id="manager" class="dialog manager" hidden></div>
+  <div id="copy-story" class="dialog copy-story" hidden></div>
+  <div id="dialog" class="dialog" hidden></div>
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

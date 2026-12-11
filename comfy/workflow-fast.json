@@ -1,0 +1,309 @@
+{
+  "version": 1,
+  "source_image": "stories/comic-style-lab/images/MOSS_00006_.png",
+  "created_at": "2026-11-22 00:53:44",
+  "image_size": [
+    1536,
+    1024
+  ],
+  "prompt": {
+    "node": "1360",
+    "key": "prompt"
+  },
+  "size": {
+    "node": "7",
+    "width": "width",
+    "height": "height",
+    "batch": "batch_size"
+  },
+  "seed": {
+    "node": "1526",
+    "key": "seed"
+  },
+  "workflow": {
+    "2": {
+      "inputs": {
+        "clip_name": "qwen3.5_9b_int8_convrot.safetensors",
+        "type": "moss_image",
+        "device": "default"
+      },
+      "class_type": "CLIPLoader",
+      "_meta": {
+        "title": "加载CLIP",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "3": {
+      "inputs": {
+        "vae_name": "flux2-vae.safetensors"
+      },
+      "class_type": "VAELoader",
+      "_meta": {
+        "title": "加载VAE",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "4": {
+      "inputs": {
+        "text": [
+          "1361",
+          0
+        ],
+        "clip": [
+          "2",
+          0
+        ]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "CLIP文本编码",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "5": {
+      "inputs": {
+        "text": "worst quality, bad anatomy, watermark, jpeg artifact",
+        "clip": [
+          "2",
+          0
+        ]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "CLIP文本编码",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "7": {
+      "inputs": {
+        "width": 1536,
+        "height": 1024,
+        "batch_size": 1
+      },
+      "class_type": "EmptyLatentImage",
+      "_meta": {
+        "title": "空Latent图像",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "8": {
+      "inputs": {
+        "aspect_ratio": "1:1 (Square)",
+        "megapixels": 1,
+        "multiple": 16
+      },
+      "class_type": "ResolutionSelector",
+      "_meta": {
+        "title": "分辨率选择器",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "13": {
+      "inputs": {
+        "unet_name": "moss_image_sft_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "class_type": "UNETLoader",
+      "_meta": {
+        "title": "UNet加载器",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "1299": {
+      "inputs": {
+        "filename_prefix": "MOSS",
+        "images": [
+          "1530",
+          0
+        ]
+      },
+      "class_type": "SaveImage",
+      "_meta": {
+        "title": "保存图像",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "1311": {
+      "inputs": {
+        "seed": [
+          "1526",
+          0
+        ],
+        "steps": 8,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1,
+        "model": [
+          "1529",
+          0
+        ],
+        "positive": [
+          "4",
+          0
+        ],
+        "negative": [
+          "5",
+          0
+        ],
+        "latent_image": [
+          "7",
+          0
+        ]
+      },
+      "class_type": "KSampler",
+      "_meta": {
+        "title": "K采样器",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "1312": {
+      "inputs": {
+        "samples": [
+          "1311",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      },
+      "class_type": "VAEDecode",
+      "_meta": {
+        "title": "VAE解码",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "1328": {
+      "inputs": {
+        "shift": 5,
+        "sampling": "flow",
+        "model": [
+          "13",
+          0
+        ]
+      },
+      "class_type": "ModelSamplingAuraFlow",
+      "_meta": {
+        "title": "采样算法（AuraFlow）",
+        "cnr_id": "comfy-core",
+        "ver": "0.42.3"
+      }
+    },
+    "1359": {
+      "inputs": {
+        "prompt": "best quality, highres,"
+      },
+      "class_type": "CR Prompt Text",
+      "_meta": {
+        "title": "质量(不动)",
+        "cnr_id": "ComfyUI_Comfyroll_CustomNodes",
+        "aux_id": "Suzie1/ComfyUI_Comfyroll_CustomNodes",
+        "ver": "d78b780ae43fcf8c6b7c6505e6ffb4584281ceca"
+      }
+    },
+    "1360": {
+      "inputs": {
+        "prompt": "Black-and-white comic illustration with bold ink linework, screentone shading and strictly monochrome values. A wide three-person scene inside a traditional Japanese room with tatami mats, shoji screens, dark wooden beams and a low wooden table, with exactly three adults — one man and two women — and no other people. The whole image is drawn with black ink, white paper and gray screentone only. On frame right, kira_oshikage, a lean, pale young man with short light-toned hair combed back into a soft side part with a few loose strands at his temple, narrow gray eyes and a tidy, unremarkable face, wears a dark suit jacket with crosshatched shadows over a crisp white dress shirt and a dark tie, with matching dark trousers, a slim black belt, his shoes replaced by a pair of plain white house slippers. He stands at the right edge in three-quarter back view, his head turned toward the two women, and holds a black smartphone up in his right hand, its rear camera aimed at them, the phone's screen facing the women and hidden from the viewer; his posture is calm and composed. On frame left, sakurajima_mai, an adult woman with long straight black hair drawn with fine white highlights, a small white hair clip on the left side of her bangs, dark eyes with a bright catchlight and a calm, composed face, wears a light-toned cardigan with screentone shading over a white blouse and a dark pleated skirt, with sheer dark pantyhose on her legs; her dark loafers are removed and set side by side on the tatami near her. She lies face-down on the tatami in a hogtie, her chest and stomach on the floor, her head toward the camera and turned to one side with one cheek against the mat, both wrists bound together behind her back with several loops of dark rope, both ankles bound together and pulled up toward her wrists so her knees bend and her lower legs lift, and a short rope connects the wrist binding to the ankle binding, the rope paths clearly visible; her skirt stays in place. A white cloth strip is tied over her mouth and around the back of her head, the cloth pressing into her cheeks; her cheeks carry dense screentone dots and short diagonal hatching, her eyes are wide and averted from the phone, and her shoulders are tense with embarrassment. A small vibrator toy, its smooth rounded shape reading as a light gray object against the dark rope, is tucked against the inside of her thigh and held in place by a thin dark rope loop, visible beside her lifted leg. In the center-right midground, kitagawa_marin, an adult woman with long light-toned hair that darkens toward the tips in a screentone gradient, swept bangs, eyes with a bright catchlight and dark iris, fair skin and an energetic, expressive face, wears small earrings and several ear piercings including an industrial piercing, a black lace choker, a bracelet and a necklace, a tied white collared shirt with a dark necktie, a dark plaid pleated miniskirt with crosshatched plaid lines, black ankle socks; her dark loafers are removed and set side by side on the tatami beside the chair. She sits on a plain wooden chair with a high back, her spine against the chair back; several loops of dark rope bind her wrists together behind the chair back, a rope loop crosses her waist and the chair back, and more rope binds her ankles to the chair's front legs, the knots and rope paths clearly visible; her shoulders are pulled back by the bindings, her knees are together. A white cloth strip is tied over her mouth and around the back of her head, the cloth pressing into her cheeks; her cheeks carry dense screentone dots and short diagonal hatching, her eyes are wide and averted from the phone, and she shrinks back against the chair in embarrassment. A small vibrator toy, its smooth rounded shape reading as a light gray object against the dark rope, is tucked against the inside of her thigh just below the skirt hem and held in place by a thin white strap, clearly visible. Behind them, a tall wooden wardrobe stands open, its rail and shelves filled with stockings in many values and styles — white, light gray, mid-gray, dark gray, black, sheer, opaque and patterned — some hanging from the rail and some folded on the shelves. Soft daylight filters through the shoji screens from frame left, laying a pale grid of light across the tatami, modeling the man's suit, Mai's face, the white cloth and the dark rope, Marin's face, the white shirt, the white cloth and the chair, while the far side of the room and the wardrobe keep a soft gray screentone shadow; a paper floor lamp near the wardrobe adds a small soft fill of light. The rendering uses dense black fills in the dark suit, chair and rope, screentone dots on the tatami, skin shadows and the wardrobe, crosshatching on the dark fabric, and clean white highlights on the white shirt, the cloth gags and the phone. A high three-quarter wide shot from the front-left, looking down across the tatami, with Mai hogtied in the left foreground, Marin tied to the chair in the center-right midground and the man at the right edge in three-quarter back view holding the phone, all three fully in frame, the two women's faces and the phone readable, no one blocking anyone else."
+      },
+      "class_type": "CR Prompt Text",
+      "_meta": {
+        "title": "CLIP文本编码",
+        "cnr_id": "ComfyUI_Comfyroll_CustomNodes",
+        "aux_id": "Suzie1/ComfyUI_Comfyroll_CustomNodes",
+        "ver": "d78b780ae43fcf8c6b7c6505e6ffb4584281ceca"
+      }
+    },
+    "1361": {
+      "inputs": {
+        "inputcount": 2,
+        "delimiter": " ",
+        "return_list": false,
+        "Update inputs": null,
+        "string_1": [
+          "1359",
+          0
+        ],
+        "string_2": [
+          "1360",
+          0
+        ]
+      },
+      "class_type": "JoinStringMulti",
+      "_meta": {
+        "title": "Join String Multi",
+        "cnr_id": "comfyui-kjnodes",
+        "aux_id": "kijai/ComfyUI-KJNodes",
+        "ver": "fca78c93f034c6e36080d64da83afe00bd5dbba6"
+      }
+    },
+    "1526": {
+      "inputs": {
+        "seed": 761746316489810
+      },
+      "class_type": "SeedNode",
+      "_meta": {
+        "title": "种子",
+        "cnr_id": "comfy-core",
+        "ver": "0.42.3"
+      }
+    },
+    "1527": {
+      "inputs": {
+        "lora_name": "MOSS-Image-SFT-8steps-DMD_latest.safetensors",
+        "strength_model": 1,
+        "model": [
+          "1328",
+          0
+        ]
+      },
+      "class_type": "LoraLoaderModelOnly",
+      "_meta": {
+        "title": "LoRA加载器（仅模型）",
+        "cnr_id": "comfy-core",
+        "ver": "0.42.3"
+      }
+    },
+    "1529": {
+      "inputs": {
+        "double_layers": "",
+        "single_layers": "22",
+        "start_percent": 0,
+        "end_percent": 0.5,
+        "model": [
+          "1527",
+          0
+        ]
+      },
+      "class_type": "SkipLayerGuidanceDiTSimple",
+      "_meta": {
+        "title": "跳过层引导（DiT简化）",
+        "cnr_id": "comfy-core",
+        "ver": "0.41.0"
+      }
+    },
+    "1530": {
+      "inputs": {
+        "any_02": [
+          "1312",
+          0
+        ]
+      },
+      "class_type": "Any Switch (rgthree)",
+      "_meta": {
+        "title": "Any Switch (rgthree)"
+      }
+    }
+  },
+  "name": "workflow-fast"
+}

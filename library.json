@@ -1,0 +1,24 @@
+{
+  "version": 2,
+  "stories_dir": "stories",
+  "knowledge_dir": "knowledge",
+  "templates_dir": "templates",
+  "port": 8790,
+  "default_story": "story-01",
+  "comfy": {
+    "url": "http://127.0.0.1:18188",
+    "timeout": 900,
+    "profiles": {
+      "native": {
+        "label": "原生",
+        "template": "comfy/workflow.json"
+      },
+      "fast": {
+        "label": "加速",
+        "template": "comfy/workflow-fast.json",
+        "description": "8 步 + MOSS DMD LoRA"
+      }
+    },
+    "default_profile": "native"
+  }
+}
