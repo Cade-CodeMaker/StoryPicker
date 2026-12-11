@@ -4,7 +4,7 @@
 
 纯本地运行：Python 标准库 + Pillow，无数据库、无前端构建、无 npm 依赖。
 
-> 给 AI / 内容创作的操作手册是 **`OPERATE.md`**：只读这一份文档即可开始写故事、改镜头、管理锚点和导出。`README.md` 主要面向平台开发与运维。
+> 内容创作的 Agent 入口是根目录的 [SKILL.md](SKILL.md)，操作手册见 [OPERATE.md](OPERATE.md)。`README.md` 主要面向平台开发与运维。
 
 ## 启动
 
@@ -158,6 +158,7 @@ python story_edit.py comfy-init ^
 ### 批量生图
 
 - 左侧每个镜头行前有复选框，可多选；「全选」选中本故事所有镜头（不受搜索/筛选影响），再点一次取消。
+- 每幕标题旁的复选框可全选或取消本幕的所有镜头，包含筛选隐藏的镜头。横杠表示该幕只选了一部分镜头。
 - 选好后点侧栏「生成所选」，按当前工作流 profile 批量提交；每个镜头使用自己的台账尺寸。
 - 已有生成任务的镜头仍可继续提交；全部完成后弹一条汇总：「批量生成完成：N 成功 / M 失败」。
 - 切换故事会清空当前选择；清除按钮只清选择，不影响已提交任务。
@@ -275,8 +276,9 @@ se.copy_story("story-01", "犬夜叉·实验", style, story_id="inuyasha-lab", d
 
 ### Python
 
+在项目根目录运行以下 Python 示例。
+
 ```python
-import sys; sys.path.insert(0, r"D:\coding\aigc-lab\story_picker")
 import story_edit as se
 
 se.list_stories()                              # 故事列表 + 轻量统计

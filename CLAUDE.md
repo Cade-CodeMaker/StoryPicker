@@ -2,7 +2,7 @@
 
 多故事分镜选图工作台。`server.py` 是唯一的写文件入口，`web/` 是纯本地 SPA，`story_edit.py` 是 agent/CLI 客户端。
 
-> **内容创作（续写、改提示词、管锚点、选题导出）先读 `OPERATE.md`**。本文件偏向平台开发约定；`OPERATE.md` 是给操作 AI 的唯一内容手册。
+> 内容创作请先读根目录的 [SKILL.md](SKILL.md)，操作细节见 [OPERATE.md](OPERATE.md)。本文件记录平台开发约定。
 
 ## 硬约束
 
@@ -64,14 +64,14 @@ knowledge/     通用知识，只读展示
 - 应用内故事标签栏用 `sessionStorage`（`story-picker-tabs-v1`）保存打开的故事和各自路由（内部标签/选中镜头/筛选/滚动）；选择故事只打开或切换标签页，不替换当前故事。
 - 非 Layout 镜头的尺寸选择只覆盖本次生图（`generate` 的 `width/height`），不写回 `structure.json`；匹配仍然只看提示词、不看尺寸。
 - 顶栏「工作流」选择器从 `GET /api/comfy` 的 `profiles` 渲染，选中值存 localStorage（`story-picker-comfy-profile`），每次 `generate` 带 `profile`。
-- 镜头多选存在 `S.selectedCodes`（Set），不进入 URL；切换故事清空。侧栏「全选」覆盖本故事全部镜头（忽略搜索/筛选），「生成所选」走 `/generate-batch`。批量任务的 `batch_id` 用于完成汇总 toast，不要逐条刷屏。
+- 镜头多选存在 `S.selectedCodes`（Set），切换故事时清空。侧栏「全选」覆盖整个故事，幕标题的复选框覆盖本幕，两个入口都包含筛选隐藏的镜头。「生成所选」走 `/generate-batch`，按 `batch_id` 汇总完成提示。
 - `S.editing`（镜头提示词）和 `S.anchorEditing`（锚点）是两套独立的编辑状态；处理 `input` 事件时先判断 `#anchor-body`，再判断 `.prompt-input`。
 - 复制故事向导在管理弹窗里打开（`S.copy`，单独一个 `#copy-story` 弹层）；预览走 `dry_run`，创建成功后刷新 library 并 `switchStory` 到新标签页。
 - 故事切换器、故事标签栏、尺寸弹层、复制向导、管理弹窗、灯箱、内部标签页都在 `app.js` 的 `render()` 流程里；新增 UI 时同步更新 `render()` 和事件委托分支。
 
 ## 测试
 
-- 后端：用临时 library（如 `D:\tmp\sp-test`）起 `--no-open --port 8791`，通过 `story_edit.py --url http://127.0.0.1:8791` 或直接 HTTP 走完整生命周期。
+- 后端：创建一个包含 `library.json` 的临时故事库，用 `python server.py --library "<临时故事库目录>" --no-open --port 8791` 启动，再通过 `story_edit.py --url http://127.0.0.1:8791` 或直接 HTTP 验证完整流程。
 - 前端：用临时目录的 `playwright-core` + 本机 Chrome 跑 headless 流程；不要往项目里加 npm 依赖。
 - 测试故事用 `ui-test` 之类的临时 ID，验证完 `archive-story` 并从 `stories/_trash/` 清掉。
 - 复制故事测试至少覆盖：`story-01`（有 §2 画风锚点）、`story-20261120-225016`（无编号锚点，需新建 §1）、`comic-style-lab`（只做 dry-run，检查 warnings）。

@@ -372,12 +372,14 @@ img { display: block; }
   margin-bottom: 2px;
 }
 
-.shot-check {
+.shot-check, .act-check {
   flex: 0 0 15px;
   margin: 0 0 0 2px;
   accent-color: var(--accent-2);
   cursor: pointer;
 }
+
+.act-check:disabled { cursor: default; }
 
 .shot-row .shot-item {
   flex: 1 1 auto;

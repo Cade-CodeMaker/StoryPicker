@@ -8,16 +8,9 @@
 
 ## 0. 一分钟上手
 
-项目根目录：
-
-```text
-D:\coding\aigc-lab\story_picker
-```
-
-先确认当前有哪些故事、默认故事是什么：
+在包含 `library.json` 和 `story_edit.py` 的项目根目录运行以下命令，查看故事列表和默认故事。
 
 ```bat
-cd /d D:\coding\aigc-lab\story_picker
 python story_edit.py stories
 python story_edit.py list --story story-01
 ```

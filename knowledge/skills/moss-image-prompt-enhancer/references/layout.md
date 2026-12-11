@@ -120,10 +120,10 @@
 ## 9. 编译与交付
 
 1. 把草稿保存为独立 JSON 文件，与编译输出分开。
-2. 调用脚本（路径按 SKILL.md 的实际位置解析）：
+2. 在 Story Picker 项目根目录运行编译脚本。
 
 ```powershell
-python "C:\Users\ROG\.claude\skills\moss-image-prompt-enhancer\scripts\compile_prompt.py" draft.json --output prompt.txt
+python knowledge/skills/moss-image-prompt-enhancer/scripts/compile_prompt.py draft.json --output prompt.txt
 ```
 
 3. 读回结果，核对主体、精确文字、人数、几何和画布尺寸。

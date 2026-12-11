@@ -5,7 +5,7 @@ description: 使用故事工作台管理故事、幕、分镜、提示词锚点�
 
 # Story Build
 
-项目在 D:\coding\aigc-lab\story_picker。先读项目的 OPERATE.md，再进入用户指定的故事。若项目路径不同，在用户指定目录找 library.json 和 OPERATE.md。
+以本文件所在目录为项目根目录，确认其中有 `library.json` 和 `story_edit.py`。先读 [OPERATE.md](OPERATE.md)，再在项目根目录执行下列命令，定位用户指定的故事。
 
 1. 用 python story_edit.py stories 查故事 ID。用 acts --story STORY_ID 和 list --story STORY_ID 查幕、镜头、顺序及其稳定 ID。
 2. 用户用「第几幕」「第几张」描述位置时，先根据当前列表解析位置，再用该项的 ID 操作。幕 ID 形如 act-…，镜头的 code 形如 shot-…。A2P3 仅是显示位置。

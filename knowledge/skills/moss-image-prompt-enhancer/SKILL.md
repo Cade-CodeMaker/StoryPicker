@@ -17,10 +17,10 @@ description: Write and revise ready-to-paste MOSS-Image positive prompts (Captio
 | `references/layout.md` | 写 Layout 草稿前必读：字段、像素坐标、拆项、多格、编译与常见错误。 |
 | `scripts/compile_prompt.py` | 把 Layout 草稿编译成最终一行 JSON，或把 `{"caption":"..."}` 还原为纯文本。不要手算中心坐标，也不要手写最终 JSON。 |
 
-脚本在本文件同目录的 `scripts/compile_prompt.py`。按 SKILL.md 的实际位置解析绝对路径，不要假设用户当前目录。Windows 示例：
+脚本位于本技能目录的 `scripts/compile_prompt.py`。以下命令从 Story Picker 项目根目录运行。
 
 ```powershell
-python "C:\Users\ROG\.claude\skills\moss-image-prompt-enhancer\scripts\compile_prompt.py" draft.json --output prompt.txt
+python knowledge/skills/moss-image-prompt-enhancer/scripts/compile_prompt.py draft.json --output prompt.txt
 ```
 
 ## 1. 先定交付物

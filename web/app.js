@@ -1362,6 +1362,9 @@ function renderShotList() {
     if ((q || S.onlyUnpicked) && !visible.length) continue;
     const id = esc(act.id);
     html += `<section class="act-group" data-act-id="${id}"><div class="act-label" draggable="true" data-drag-act="${id}">
+      <input type="checkbox" class="act-check" data-act-id="${id}" data-shot-count="${act.shot_count}"
+             ${act.shot_count ? "" : "disabled"} aria-label="选择第 ${act.position} 幕「${esc(act.title)}」的所有镜头"
+             title="全选或取消本幕镜头">
       <span class="drag-grip" aria-hidden="true">⠿</span><span class="act-number">第 ${act.position} 幕</span><span class="act-name" data-rename-act="${id}" tabindex="0" title="双击重命名">${esc(act.title)}</span>
       <div class="act-actions">
         <button class="structure-icon" data-act="structure-add-shot" data-id="${id}" title="新增镜头" aria-label="新增镜头">＋</button>
@@ -1372,12 +1375,10 @@ function renderShotList() {
     </div>`;
     for (const s of visible) {
       const n = s.images.length;
-      const selected = S.selectedCodes.has(s.code);
       const job = activeJob(s.code);
       html += `
         <div class="shot-row" draggable="true" data-drag-shot="${esc(s.code)}" data-parent-act="${id}">
-          <input type="checkbox" class="shot-check" data-code="${esc(s.code)}"
-                 ${selected ? "checked" : ""} aria-label="选择 ${esc(s.code)}"
+          <input type="checkbox" class="shot-check" data-code="${esc(s.code)}" aria-label="选择 ${esc(s.code)}"
                  title="选择 ${esc(s.code)}">
           <button class="shot-item ${s.code === S.selectedCode ? "active" : ""} ${n ? "" : "noimg"} ${job ? "running" : ""}"
                   data-act="select-shot" data-code="${esc(s.code)}"
@@ -1393,7 +1394,26 @@ function renderShotList() {
     html += `<div class="act-drop" data-drop-act="${id}"></div></section>`;
   }
   el.innerHTML = html || `<div class="side-empty">没有匹配的镜头</div>`;
+  renderShotSelection();
   renderShotJobDots();
+}
+
+function renderShotSelection() {
+  const selectedByAct = new Map();
+  for (const shot of S.state.shots) {
+    if (!S.selectedCodes.has(shot.code)) continue;
+    selectedByAct.set(shot.act_id, (selectedByAct.get(shot.act_id) || 0) + 1);
+  }
+  const list = $("#shot-list");
+  for (const input of list.querySelectorAll(".shot-check")) {
+    input.checked = S.selectedCodes.has(input.dataset.code);
+  }
+  for (const input of list.querySelectorAll(".act-check")) {
+    const selected = selectedByAct.get(input.dataset.actId) || 0;
+    const total = Number(input.dataset.shotCount);
+    input.checked = total > 0 && selected === total;
+    input.indeterminate = selected > 0 && selected < total;
+  }
 }
 
 function renderShotJobDots() {
@@ -2799,10 +2819,14 @@ document.addEventListener("change", (e) => {
     saveComfyProfile(S.comfyProfile);
     const profile = currentComfyProfile();
     toast(`生图工作流：${profile ? profile.label : S.comfyProfile}`);
-  } else if (e.target.classList && e.target.classList.contains("shot-check")) {
-    const code = e.target.dataset.code;
-    if (e.target.checked) S.selectedCodes.add(code);
-    else S.selectedCodes.delete(code);
+  } else if (e.target.matches(".shot-check, .act-check")) {
+    const { actId, code } = e.target.dataset;
+    const codes = actId ? S.state.shots.filter((shot) => shot.act_id === actId).map((shot) => shot.code) : [code];
+    for (const code of codes) {
+      if (e.target.checked) S.selectedCodes.add(code);
+      else S.selectedCodes.delete(code);
+    }
+    renderShotSelection();
     renderBatchBar();
   }
 });
