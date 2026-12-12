@@ -108,6 +108,23 @@
 - 先检查字号能否容纳文字：十来个字的大标题、长段落和小脚注的可读性不是一回事。字数多时增加画布/字区、减少装饰或拆图，不擅自删掉用户要求的字。
 - 小字仍可能出现错字；位置正确不等于内容逐字正确。
 
+### 7.1 用双引号把文案钉死（2026-12-12 实测）
+
+`caption` 里用 ASCII 双引号包住要还原的原文，模型会逐字画出引号内的字符串；中文同样有效。
+
+```text
+A single line of small pale message text on the dark band across the lower part of the screen,
+reading "你的女人在我手上" exactly as written, plain sans-serif characters, evenly spaced and centred,
+no icons and no other interface elements.
+```
+
+- 引号内一个字不多不少，不加空格与换行；标点写在引号内。
+- 必须写落点（屏幕暗条、纸条、招牌、标签）与外观（字体、大小、颜色、对齐），只写“一行字”会糊。
+- 整段提示词不能留 `no lettering`、`no text`、`no speech balloons` 这类否定词：画风句里带这些时裁掉那半句，否则模型画出空白。
+- `caption` 带引号、`text` 字段放不带引号的纯字，两者必须一致。
+- 一句一条；要两段文字就拆两个 `text` 项。长度控制在六到十二字最稳，超过二十字拆图。
+- 实测案例：美漫实验 A4P13，手机屏幕下方文案逐字还原，同格屏幕照片用「照搬前一格提示词」的 `object` 项保持构图一致。
+
 ## 8. 多格漫画与拼贴
 
 `canvas="multi_panel"` 只标明整体类型。需要实际格框时，在 `summary` 描述读序和边界；用 `object` 表示每格可见背景区域，再用 `character`/`text` 项在对应**全局区域**布置人物与对白。

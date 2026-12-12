@@ -45,3 +45,55 @@ hogtie、趴地、跪伏这类姿态，只写“低机位 + 抬起”模型会�
 - **衣物堆在哪、离开哪里**：`the skirt is bunched up at her waist and its hem lies folded over her lower back, well clear of the calves`。
 - **地面投影**：`the long soft shadow of her bound body onto the carpet`，影子贴地最能纠正重心。
 - 构图仍难时改走**低机位背影三分之四视角**，把上半身、背后反绑的手臂和后脑勺一起带进画面，用身体纵深感替代“悬空局部特写”。A3P45 用这个方案修掉了裙子/大腿错位。
+
+### 让屏幕/照片里出现前面某一格：Layout 照搬 + 双引号文案（2026-12-12 验证）
+
+写「手机屏幕上显示一张照片」时，只写一句 `its screen showing a photograph of ...`，屏幕里那张图和实际那一格会完全不像。做法：
+
+- 改用 **Layout**，`items` 三条：手机本体（`object`）、屏幕里的照片（`object`，正文**原样照搬**那一格的提示词）、屏幕下方的文案（`text`）。
+- 抄来的正文只删两处：拍照者本人那一句（他是摄影者，不该出现在照片里），以及相机句里提到他的分句。其余逐字保留，屏幕里的椅子、胶带、衣装才会和前面一致。
+- 文案写两处：`caption` 里用双引号包住要还原的文字，`text` 字段再放一份纯文字。双引号里的字符串会被逐字画出。
+- 这一格的画风句要删掉 `no lettering` 半句，否则模型拒绝在屏幕上写字。
+- 用编译器出 JSON：`python knowledge\skills\moss-image-prompt-enhancer\scripts\compile_prompt.py draft.json --output prompt.txt`，draft 用 `abs` + `xyxy`，输出 `abs_centralized` + `yxyx`。A4P13 用这套写法让手机画面和 A4P12 完全对上。
+
+---
+
+## 画面文字：双引号里的字符串会被逐字还原（2026-12-12 验证）
+
+需要画面里出现**指定文字**（短信、纸条、告示、屏幕文案、书页、时间戳）时，把要还原的字放进**双引号**，其余部分照常用英文描述它长在哪、多大、什么字体。引号内的字符串会被逐字画出。
+
+实测：A4P13 手机屏幕下方 `reading "你的女人在我手上"` 逐字还原成功，中文可用。
+
+### 写法
+
+```text
+a single line of small pale message text on the dark band across the lower part of the screen,
+reading "你的女人在我手上" exactly as written, plain sans-serif characters, evenly spaced and centred
+```
+
+三个部件缺一不可：
+
+1. **位置**：`on the dark band across the lower part of the screen` / `on the paper strip` —— 文字必须有落点，凭空漂着会糊。
+2. **引号内的原文**：要一个字不多、一个字不少地写进去；换行、空格都不要加。
+3. **外观**：`plain sans-serif characters, evenly spaced and centred, small pale text` —— 字体、大小、颜色、对齐各写一句，比只写“一行字”稳得多。
+
+### 硬规则
+
+- **必须删掉所有“不要字”的否定词**：`no lettering`、`no speech balloons and no lettering`、`no text`、`no captions`。画风句里带这些时，整句照用但把那半句裁掉（A4P13 就是这么处理的：保留 `American Comic Book Style. ... high-contrast inked shadows.`，删掉结尾的 `single illustration, no speech balloons and no lettering.`）。
+- **Layout 里两份都写**：`caption` 里用双引号包住原文（给模型看位置与外观），`text` 字段放**不带引号**的纯字（给渲染用）。
+- **一句一条**：一个画面只要一段文字；要两段（例如标题 + 正文）就拆成两个 `text` 项，各自给 bbox，别塞成一段。
+- **短句优先**：六到十二个字最稳；超过二十字容易缺笔画或被截断，宁可拆成两格。
+- **标点写在引号内**：`"你跑不掉的。"` 这样写；引号内不要再嵌套英文引号。
+- **不要写 UI 图标、电量、聊天气泡尾**：只写文字本身，其他一律不描述，否则屏幕会被画成一堆假界面。
+- 中文以外的语言同法：`reading "KEEP OUT" exactly as written`。
+
+### 检查清单
+
+- [ ] 引号内的字与需求逐字一致，无多余空格与换行。
+- [ ] 整段提示词里搜不到 `no lettering` / `no text` 一类词。
+- [ ] 文字写了落点（哪个面、哪条带、哪块牌）。
+- [ ] 外观写了字体 + 大小 + 颜色 + 对齐。
+- [ ] Layout 的 `caption` 带引号、`text` 不带引号，两者文字一致。
+- [ ] 出图后逐字核对，缺笔画就缩短文字或加 `large clear characters` 重出。
+
+> 这套技巧和「Layout 照搬前一格」是配套的：先照搬画面保证构图一致，再用双引号把文案钉死在屏幕的空白带上。
