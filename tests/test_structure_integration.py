@@ -53,18 +53,52 @@ class StructureIntegrationTest(unittest.TestCase):
             exported = json.loads((store.export_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(exported[0]["code"], shot)
             self.assertEqual(exported[0]["copied_to"], f"{shot}__candidate.png")
+            dialogue = [{"id": "speech", "text": "A light on the island."}]
+            revision = store.get_lettering(code=shot)["revision"]
+            store.save_lettering(dialogue, revision, code=shot)
             clone = library.copy_story("demo", "Copy", {
                 "name": "A new style", "prompt": "Watercolor.",
                 "old_prefixes": ["A revised"],
             }, sid="demo-copy")
-            clone_state = library.get(clone["story"]["id"]).scan()
+            clone_store = library.get(clone["story"]["id"])
+            clone_state = clone_store.scan()
             self.assertEqual(clone_state["shots"][0]["label"], "A1P1")
             self.assertTrue(clone_state["shots"][0]["prompt"].startswith("Watercolor."))
             self.assertEqual(clone_state["stats"]["images"], 0)
+            self.assertEqual(clone_store.get_lettering(code=shot)["items"], dialogue)
             call("/update-shot", {"code": "C1P1", "panel": {"title": "Invalid"}}, status=400)
             call("/delete-act", {"act_id": first})
             call("/delete-shot", {"code": shot})
             self.assertEqual(call("/state")["stats"]["unmatched"], 1)
+
+    def test_caption_wrapper_is_caption_and_survives_style_copy(self):
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            library = server.Library(Path(temp))
+            library.create("Demo", "demo")
+            store = library.get("demo")
+            act = store.change_structure("add-act", {"title": "Act"})["acts"][0]["id"]
+            raw = json.dumps({"caption": "First line. Body one.\n\nBody two."}, ensure_ascii=False)
+            state = store.change_structure("add-shot", {
+                "act_id": act,
+                "panel": {"title": "Wrapped", "prompt": raw},
+            })
+            shot = state["shots"][0]
+            self.assertEqual(shot["form"], "Caption")
+            self.assertEqual(shot["prompt"], "First line. Body one.\n\nBody two.")
+            self.assertEqual(json.loads(shot["raw_prompt"]), json.loads(raw))
+            store.change_structure("add-shot", {
+                "act_id": act,
+                "panel": {"title": "Wrapped 2", "prompt": json.dumps(
+                    {"caption": "First line. Beta three."}, ensure_ascii=False)},
+            })
+            clone = library.copy_story("demo", "Copy", {
+                "name": "Style", "prompt": "Watercolor.", "old_prefixes": ["First line."],
+            }, sid="demo-copy")
+            cloned = library.get(clone["story"]["id"]).scan()["shots"][0]
+            self.assertEqual(cloned["form"], "Caption")
+            self.assertEqual(cloned["prompt"], "Watercolor. Body one.\n\nBody two.")
+            self.assertEqual(json.loads(cloned["raw_prompt"])["caption"],
+                             "Watercolor. Body one.\n\nBody two.")
 
     def test_move_between_libraries_rebuilds_cache_and_export(self):
         with tempfile.TemporaryDirectory(dir=".") as temp:
@@ -83,10 +117,12 @@ class StructureIntegrationTest(unittest.TestCase):
             target = server.Library(Path(temp) / "destination")
             story_dir = target.story_dir("demo")
             story_dir.mkdir()
-            for name in ("story.json", "structure.json", "prompt-anchors.md", ".state/picks.json"):
+            for name in ("story.json", "structure.json"):
                 dest = story_dir / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(original.dir / name, dest)
+            shutil.copytree(original.dir / "shots", story_dir / "shots")
+            shutil.copytree(original.dir / "anchors", story_dir / "anchors")
             shutil.copytree(original.images_dir, story_dir / "images")
             self.assertEqual([story["id"] for story in target.list()], ["demo"])
 

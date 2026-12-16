@@ -14,7 +14,7 @@ const target = {
 const context = {
   document: {
     addEventListener: (type, fn) => { handlers[type] = fn; },
-    querySelectorAll: () => [button],
+    querySelectorAll: (selector) => selector === ".shot-actions-menu[open]" ? [] : [button],
     createElement: () => ({ focus() {}, select() {}, addEventListener() {} }),
   },
   S: { editing: null, selectedCode: null },

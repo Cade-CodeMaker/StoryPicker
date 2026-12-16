@@ -29,9 +29,9 @@ python story_edit.py show SHOT_ID --story story-01
 
 1. `stories/<id>/story.json`：故事的默认形式和尺寸。
 2. `stories/<id>/structure.json`：故事概览、幕和镜头。用 acts、list 和 show 获取实时顺序及目标镜头。
-3. `stories/<id>/prompt-anchors.md`：当前故事所有可复用锚点。
+3. `stories/<id>/anchors/`：当前故事所有可复用锚点。
 
-本文第 4.5 节已给出必须遵守的浓缩规则；需要更细的词库、Layout 示例或修改表时，再查阅 `knowledge/MOSS二次元提示词模板_sfw版.md`。
+本文第 4.5 节已给出必须遵守的浓缩规则；需要更细的词库、Layout 示例或修改表时，再查阅 `knowledge/MOSS二次元提示词模板.md`。
 
 ---
 
@@ -42,7 +42,7 @@ python story_edit.py show SHOT_ID --story story-01
 3. **通过 `story_edit.py` 修改故事数据。** 接口管理稳定 ID、顺序、备份和 409 冲突保护。
 4. **用稳定 ID 指定幕和镜头。** 网页按当前顺序计算显示编号，锚点编号独立维护。
 5. **不直接改 `.state/`、`images/`、`exports/`。** 这些是状态或派生产物。
-6. **锚点正文原样复用，不改写同义句。** 改写会让发色、衣装、场景细节逐张漂移。
+6. **锚点正文原样复用，不改写同义句。** 改写会让发色、衣装、场景细节逐张漂移。画面需要出现文字时，允许按 §4.5 的画面文字规则删掉会抑制文字的 `no lettering` 半句，其余仍原样复用。
 7. **提示词里不要出现 `§N`、尺寸、形式、生成参数、质量词。** `§N` 只出现在大纲、故事内容或备注里。
 8. **一格只写一个动作瞬间。** 不要把“捆完 + 塞嘴 + 蒙布”塞进同一格。
 9. **所有角色均为成年人。** 不加入未成年角色，不把现实人物写进性场景，不把虚构情节写成现实行为指南。
@@ -58,12 +58,12 @@ python story_edit.py show SHOT_ID --story story-01
 | `library.json` | 故事库配置 | 看 `default_story`；通常不用改 |
 | `stories/<id>/story.json` | 故事元数据 | 看默认形式和尺寸；改标题用 CLI |
 | `stories/<id>/structure.json` | 故事台账，**真源** | 读概览、幕和镜头 |
-| `stories/<id>/prompt-anchors.md` | 本故事锚点库，**真源** | 找身份、衣装、场景、道具的原文 |
+| `stories/<id>/anchors/` | 本故事锚点库，**真源** | 找身份、衣装、场景、道具的原文 |
 | `stories/<id>/images/` | 候选图 | ComfyUI 输出放这里；不要手动改名 |
 | `stories/<id>/exports/final/` | 定稿导出区 | 由 `export` 生成，不要手改 |
 | `stories/<id>/.state/` | 选择、缓存、备份 | 不要手改；备份可查看 |
-| `knowledge/MOSS二次元提示词模板_sfw版.md` | 通用写词规范 | 写提示词时查阅 |
-| `knowledge/skills/moss-image-prompt-enhancer/scripts/compile_prompt.py` | Layout 草稿编译器 | 写 Layout 时用 |
+| `knowledge/MOSS二次元提示词模板.md` | 通用写词规范 | 写提示词时查阅 |
+| `.agents/skills/story-agent/scripts/compile_prompt.py` | Layout 草稿编译器 | 写 Layout 时用 |
 | `story_edit.py` | 唯一操作接口 | 所有内容操作都通过它 |
 
 ### 当前故事
@@ -85,7 +85,6 @@ python story_edit.py stories
   "id": "story-01",
   "title": "故事 1",
   "images": "images",
-  "anchors_file": "prompt-anchors.md",
   "exports": "exports",
   "defaults": { "form": "Caption", "size": "1536×1024" }
 }
@@ -99,45 +98,31 @@ python story_edit.py stories
 ### 3.2 幕、镜头与排序
 
 
-每个故事的幕和镜头保存在 structure.json。幕列表和每幕的镜头列表决定显示顺序。
+每个故事的 structure.json 保存幕，以及各幕依次引用的镜头文件。镜头文件存放在 shots/，其中包含提示词、对白、锚点链接、候选图和定稿选择。
 幕 ID 形如 act-…，镜头 ID 形如 shot-…。接口字段 code 和 CLI 的镜头参数均使用镜头 ID。
 界面的 A2P3 表示第 2 幕第 3 个镜头。移动或插入会更新显示编号。镜头 ID、候选图归属和定稿保持稳定。
 
-### 3.3 `prompt-anchors.md` 的结构
+### 3.3 锚点文件
 
-````markdown
-# MOSS 提示词锚点
+`anchors/` 每个 Markdown 文件保存一个锚点。`structure.json` 维护展示编号和文件链接。镜头资料中的 `anchor_links` 数组存储相对于故事根目录的链接，可以在网页编辑镜头资料时勾选。正文中的编号是创作文本。
 
-## 拼接顺序
-（总说明）
+**用 CLI 给镜头关联锚点**
 
----
+1. 运行 `python story_edit.py anchors --story STORY_ID`，从目标条目复制 `sections[].src`。同一个编号在不同故事里可以代表不同内容，请使用当前故事返回的路径。
+2. 运行 `python story_edit.py show SHOT_ID --story STORY_ID`，读取 `panel.anchor_links`。新增镜头时用 `add` 返回的 `new_code` 作为 `SHOT_ID`。
+3. 将编辑后的**完整列表**写入 UTF-8 文件 `links.json`。例如，若要保留第一个链接并添加第二个，且查询返回了下列路径，文件内容为：
 
-## 1. 锚点名（状态 / 日期）
+   ```json
+   {"anchor_links": ["anchors/anchor-2.md", "anchors/anchor-4.md"]}
+   ```
 
-中文说明：什么时候用、怎么替换占位。
+4. 运行 `python story_edit.py update-shot SHOT_ID --panel-file links.json --story STORY_ID`。再用 `show` 核对镜头链接，或用 `anchor NUM` 加相同的 `--story` 查看该锚点的 `ref_codes`。
 
-```text
-可直接拼进正向提示词的英文原文。
-```
-````
+省略 `anchor_links` 会保留原引用，传入 `[]` 会清空该镜头的引用。建立链接后，按创作需要把锚点里的英文原文写进提示词；关联操作本身不会改写提示词。
 
-- `## N. 标题` 是锚点边界；编号 `N` 被 `structure.json` 里的 `§N` 引用。
-- 前言里的 `## 拼接顺序` 不是编号锚点，只读。
-- 中文说明不进入提示词；**只取 `text` 代码块里的英文原文**。
-- 一个锚点可以有多个代码块（例如“核心”和“配套光照”），按说明组合。
-- 变体锚点（衣装 A/B/B′）只替换对应槽位，身份句保持原样。
-- 锚点编号不自动重排；新增取 `max+1`。
-- `§N` 只用于大纲/故事内容/备注，**不要写进最终提示词**。
+### 3.4 图片归属
 
-### 3.4 图片与匹配
-
-- 已配置 ComfyUI 时，网页「开始生图」或 `python story_edit.py generate SHOT_ID --story story-01` 会提交当前台账提示词和镜头尺寸，完成图自动下载到 `images/`。
-- 也可以把 ComfyUI 等外部工具的输出放进 `stories/<id>/images/`。
-- 匹配规则是**严格包含**：图片内嵌的 ComfyUI 提示词必须完整包含 `structure.json` 中该镜头的提示词，才算匹配。
-- 不做模糊匹配。匹配不上就是未匹配，通常说明图片不是用当前提示词生成的，或提示词被改过。
-- 手动归入优先于自动匹配；`assign` 可以改归属，`pick` 决定定稿。
-- 修改提示词后，旧图可能全部变成未匹配，这是正常的；需要重新生成或手动归入。
+生成图片直接关联提交任务的镜头。外部图片可在未分配列表中归入镜头。`assign` 可以改归属，`pick` 决定定稿。提示词修改不会改变已有的图片归属。
 
 ---
 
@@ -173,7 +158,7 @@ python story_edit.py stories
 
 ### 4.4 锚点复用
 
-- 身份、衣装、场景、道具优先从 `prompt-anchors.md` 取原文。
+- 身份、衣装、场景、道具优先从 `anchors/` 取原文。
 - **原样拼接**，不改写同义句，不省略关键颜色/形状词。
 - 名字 tag 不承担识别；必须带身份描述句。
 - 衣装变体只替换衣装槽位；身份句不动。
@@ -183,9 +168,9 @@ python story_edit.py stories
 
 ### 4.5 提示词写作（MOSS 浓缩规则）
 
-默认英文；用户明确要求中文时才写中文。最终提示词必须是一行。
+默认英文；用户明确要求中文时才写中文。普通 Caption 允许合理分段；Layout 的最终提示词仍是一行 JSON。Caption 可直接用纯文本；需要 JSON 形式传入时可用 `{"caption":"..."}`，工作台会按 Caption 识别，展示和生成时取其中的 `caption` 文本。
 
-1. **画风首句**：第一句永远是画风锚点原文，例如 `American Comic Book Style.`；不叠加其他画风词、媒介词、质量词。
+1. **画风首句**：有画风锚点时，第一句使用画风锚点原文，例如 `American Comic Book Style.`，不叠加其他画风词、媒介词、质量词；没有画风锚点时按用户指定 → 表现方式 → 题材默认确定。
 2. **角色**：每个角色独立主语，写身份、衣装、动作、视线；多人不要把属性串在一起。
 3. **动作**：固定一个瞬间；写清哪只手、接触哪个部位、身体朝向、支撑/悬空、共享道具只一件。
 4. **镜头**：先决定看什么（脸/动作/环境），再写景别、机位、观看方向、主体占比；全身动作给头脚留边。
@@ -209,20 +194,20 @@ python story_edit.py stories
   - 框用整数中心坐标；不要手算，优先用编译器：
 
 ```bat
-python knowledge\skills\moss-image-prompt-enhancer\scripts\compile_prompt.py draft.json --output prompt.txt
+python .agents\skills\story-agent\scripts\compile_prompt.py draft.json --output prompt.txt
 ```
 
 - 多格中同一角色跨格出现，每格重述身份，并在 `summary` 写明“同一人出现 N 次，不是 N 个人”。
-- 悬浮窗格只露需要的部分；切手就写 `no head, no face`，避免模型补出整个人。
+- 悬浮窗格只露需要的部分；普通裁切优先用正向裁切句，悬浮窗格需要明确排除画外部分时可写 `no head, no face`，避免模型补出整个人。
 
 #### 多图 Layout 的中性写法（2026-11-15 验证）
 
-多图 Layout 只负责排布。`comic page`、`sequential art`、`panel borders`、`gutter`、`ink`、`speech balloons`、`lettering`、`dynamic diagonal action lines`，以及 `meta` 里的 `comic page` / `sequential art`、`canvas: "multi_panel"`，都可能被模型当成画风指令，把原本的 §2 画风带成美漫页。
+多图 Layout 只负责排布。`comic page`、`sequential art`、`panel borders`、`gutter`、`ink`、`speech balloons`、`lettering`、`dynamic diagonal action lines`，以及 `meta` 里的 `comic page` / `sequential art`，都可能被模型当成画风指令，把原本的 §2 画风带成美漫页。
 
 要保持原画风：
 
 - 画风句仍然只用 §2 原文，不要同时拼 §12。
-- 省略可选的 `meta` 和 `canvas` 字段。
+- 多格时默认写 `summary.canvas: "multi_panel"`；可选的 `meta` 仍建议省略，避免把漫画媒介标签带进画风。
 - 把 `panel` 改成 `image area`：`four separate rectangular image areas`、`top image area`、`bottom-left image area`、`bottom-middle image area`、`bottom-right image area`。
 - 间隔写 `plain white space between them`，不写 `panel borders` / `gutter` / `ink`。
 - 每个区域加 `one image area only, with no extra view inserted`，防止模型把一格拆成两格。
@@ -254,7 +239,7 @@ python story_edit.py show SHOT_ID --story story-01
 
 - `stories/story-01/story.json`
 - `stories/story-01/structure.json`（概览与镜头）
-- `stories/story-01/prompt-anchors.md`（相关锚点全文）
+- `stories/story-01/anchors/`（相关锚点全文）
 
 ### 第 1 步：规划这一格
 
@@ -273,7 +258,7 @@ python story_edit.py anchor-add --title "新锚点名" --prompt-file body.txt --
 ```
 
 - `body.txt` 是 UTF-8；正文里用 text 代码块包住可复用英文。
-- 新编号自动取 `max+1`，不要自己指定编号。
+- 服务自动分配新编号。
 - 加完用 `python story_edit.py anchor <num> --story story-01` 确认。
 
 ### 第 3 步：新增镜头
@@ -298,11 +283,11 @@ python story_edit.py add ^
 - 不传 `--after` 表示接在最后一格之后。
 - 不传 `--form` / `--size` / `--style` / `--role` 时，继承 `--after` 那一格。
 - `--prompt` 适合短提示词；长提示词用 `--prompt-file` 或 `--stdin`，避免 Windows 命令行转义问题。
-- Layout JSON 以 `{` 开头时会自动识别为 `Layout`；也可以显式传 `--form Layout`。
+- Layout JSON 以 `{` 开头时会自动识别为 `Layout`；`{"caption":"..."}` 包装会自动识别为 Caption；也可以显式传 `--form Layout` 或 `--form Caption`。
 
 ### 第 4 步：生成图片并重新扫描
 
-已配置 ComfyUI 时可以直接生成（默认 1 张，完成后自动落盘并按严格包含匹配）：
+已配置 ComfyUI 时可以直接生成（默认 1 张，完成后自动落盘并关联目标镜头）：
 
 ```bat
 python story_edit.py generate SHOT_ID --story story-01
@@ -316,7 +301,7 @@ python story_edit.py jobs --story story-01
 
 - 已有活动任务的镜头仍可继续提交，批量任务完成后给一条汇总。
 - 批量每个镜头用自己的台账尺寸；批量不提供逐镜头尺寸覆盖。
-- 工作流用网页顶栏「工作流」选择（`原生 / 加速`），命令行用 `--profile native/fast`。两套工作流都按当前台账提示词、镜头尺寸和随机 seed 注入，出图后仍按严格包含自动匹配。
+- 工作流用网页顶栏「工作流」选择（`原生 / 加速`），命令行用 `--profile native/fast`。两套工作流都按当前台账提示词、镜头尺寸和随机 seed 注入，出图后直接记录所属镜头。
 
 非 Layout 镜头可以用 `--width/--height` 或网页尺寸菜单临时换比例；**只覆盖本次生图，不写回 structure.json**。Layout 镜头尺寸由 JSON 决定，不能覆盖。
 
@@ -441,7 +426,7 @@ python story_edit.py anchor-edit --help
 
 ### 409
 
-说明 `structure.json` 或 `prompt-anchors.md` 在服务上次扫描后被外部改过。
+说明 `structure.json` 或 `anchors/` 在服务上次扫描后被外部改过。
 
 ```bat
 python story_edit.py rescan --story story-01
@@ -459,7 +444,7 @@ python story_edit.py rescan --story story-01
 2. 读大纲和最后一格，确认下一格要承载的剧情。
 3. 需要新锚点先 `anchor-add`。
 4. `add`（不传 `--after` 表示追加）。
-5. 用 `show` 检查新增镜头的标题、内容和提示词，再用 `list` 确认位置。
+5. 按 §3.3 把本镜头使用的锚点写入 `anchor_links`，用 `show` 检查标题、链接和提示词，再用 `list` 确认位置。
 
 > 新增后用 list 检查排序，再用 new_code 对应的稳定 ID 查看镜头。
 
@@ -484,7 +469,7 @@ python story_edit.py rescan --story story-01
 1. 先确认它真的跨多格复用；一次性描述不要进锚点。
 2. 写正文：中文说明 + text 代码块英文原文；变体写清替换条件。
 3. `anchor-add --title ... --prompt-file ...`。
-4. 在 `structure.json` 的大纲/故事内容/备注里用 `§N` 引用；提示词里粘贴英文原文。
+4. 将该锚点的 `src` 加入目标镜头的 `anchor_links`（见 §3.3），在提示词中粘贴需要的英文原文。
 5. `anchors` 确认 `ref_count`。
 
 ### 配方 E：修改镜头资料和排序
@@ -553,7 +538,7 @@ python story_edit.py anchor-delete 4 --story story-01
 
 - 如果 `ref_count > 0`，接口会拒绝；确认要删才加 `--force`。
 - 删除后编号不重排；`§5` 仍然是 `§5`，不会变成 `§4`。
-- 删之前先确认没有提示词正文依赖它；`§N` 引用不会自动改写。
+- 强制删除会从所有相关镜头的 `anchor_links` 中解除该链接。已复制进提示词的英文原文和备注里的编号仍然保留。
 
 ---
 
@@ -564,8 +549,8 @@ python story_edit.py anchor-delete 4 --story story-01
 - [ ] 通过 CLI 确认镜头 ID、所在幕和显示位置。
 - [ ] 标题、故事内容、提示词、备注四块齐全。
 - [ ] `故事内容` 是中文创作意图，不是提示词翻译。
-- [ ] 提示词是一行英文；Layout 是一行合法 JSON。
-- [ ] 第一句是画风锚点原文。
+- [ ] 普通 Caption 可合理分段；Layout 是一行合法 JSON。
+- [ ] 有画风锚点时，第一句是画风锚点原文。
 - [ ] 身份句、衣装句、场景句、道具句来自锚点原文，没有同义改写。
 - [ ] 没有 `§N`、尺寸、形式、质量词、评分、画师、负向词、生成参数。
 - [ ] 一个动作瞬间；前后格衣装/道具/朝向/光线连续。
@@ -589,7 +574,7 @@ python story_edit.py anchor-delete 4 --story story-01
 | 409 | 故事结构或锚点被外部改过 | `rescan` 后重新确认目标 |
 | `镜头不存在` | 镜头 ID 错误或已删除 | `list` 查稳定 ID |
 | `锚点不存在` | 编号写错 | `anchors` 重新确认 |
-| 锚点删除被拒 | 仍被 `§N` 引用 | 先改引用，或确认后 `--force` |
+| 锚点删除被拒 | 镜头的 `anchor_links` 仍包含该文件 | 查看 `ref_codes` 并更新对应镜头，或确认后 `--force` |
 | Layout 报“不是合法 JSON” | 有换行/注释/尾逗号/中文引号 | 用编译器生成一行 JSON |
 | 图全部未匹配 | 提示词改过，图是旧版 | 重新生成，或手动 `assign` |
 | `image_count` 为 0 | 图片没放进 `images/` 或文件名不对 | 放图后 `rescan` |

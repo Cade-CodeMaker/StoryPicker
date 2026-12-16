@@ -11,7 +11,7 @@ let handler;
 let copied;
 let dialogAction;
 const context = {
-  document: { addEventListener: (_, fn) => { handler = fn; } },
+  document: { addEventListener: (_, fn) => { handler = fn; }, querySelectorAll: () => [] },
   S: { state: { shots: [{ code: "C1P33", prompt: "P33 prompt" }] } },
   copyText: (text) => { copied = text; },
   handleCopyAct: (act) => { dialogAction = act; },

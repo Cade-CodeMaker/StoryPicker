@@ -1,6 +1,6 @@
 "use strict";
 
-const TABS = ["shots", "tray", "anchors", "export", "knowledge"];
+const TABS = ["shots", "dialogue", "tray", "anchors", "export", "knowledge"];
 const TABS_STORE = "story-picker-tabs-v1";
 const COMFY_PROFILE_STORE = "story-picker-comfy-profile";
 const SIZE_PRESETS = [
@@ -19,7 +19,10 @@ const S = {
   selectedCode: null,
   query: "",
   onlyUnpicked: false,
+  shotProgress: "all",
+  dialogueOverview: null,
   trayQuery: "",
+  recentShot: new Map(),
   promptMode: {},
   expanded: false,
   lb: null,
@@ -34,10 +37,14 @@ const S = {
   anchorSaving: false,
   anchorQuery: "",
   exportInfo: null,
+  exportCheck: null,
+  exportLettering: false,
+  exportBusy: false,
   knowledge: null,
   knowFile: null,
   jobs: [],
   jobTimer: null,
+  retryingJobs: new Set(),
   comfy: null,
   comfyProfile: "",
   tabs: [],
@@ -98,6 +105,22 @@ const post = (path, body = {}) => api(path, { method: "POST", body });
 const patch = (path, body = {}) => api(path, { method: "PATCH", body });
 const del = (path) => api(path, { method: "DELETE" });
 
+function readDraft(key, base) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(`story-picker-draft:${JSON.stringify(key)}`));
+    return saved?.base === JSON.stringify(base) ? saved.value : null;
+  } catch (_) { return null; }
+}
+
+function writeDraft(key, base, value) {
+  try {
+    const storageKey = `story-picker-draft:${JSON.stringify(key)}`;
+    if (value == null) localStorage.removeItem(storageKey);
+    else localStorage.setItem(storageKey, JSON.stringify({ base: JSON.stringify(base), value }));
+    return true;
+  } catch (_) { return false; }
+}
+
 const ACTIVE_JOB = new Set(["queued", "running", "fetching"]);
 const isActiveJob = (j) => !!j && ACTIVE_JOB.has(j.status);
 const activeJob = (code) => (S.jobs || []).find((j) => j.code === code && isActiveJob(j));
@@ -107,7 +130,8 @@ const activeJobsText = (code) => {
 };
 
 function jobStatusText(job) {
-  const label = { queued: "排队中", running: "运行中", fetching: "取图中" }[job.status] || job.status;
+  const label = { queued: "排队中", running: "运行中", fetching: "取图中",
+    done: "已完成", error: "失败" }[job.status] || job.status;
   const secs = Math.round(job.elapsed || 0);
   const prof = job.profile_label ? ` · ${job.profile_label}` : "";
   return `${label} · ${secs}s${prof}`;
@@ -160,22 +184,27 @@ function storyById(id) {
 }
 
 function loadTabsState() {
-  try {
-    const data = JSON.parse(sessionStorage.getItem(TABS_STORE) || "null");
-    return data && typeof data === "object" ? data : null;
-  } catch (_) {
-    return null;
+  // Preserve the workspace of an existing browser tab. A new tab starts
+  // from the most recently saved workspace in this browser.
+  for (const name of ["sessionStorage", "localStorage"]) {
+    try {
+      const data = JSON.parse(window[name].getItem(TABS_STORE) || "null");
+      if (data && Array.isArray(data.tabs)) return data;
+    } catch (_) { /* Try the next storage if this one cannot be read. */ }
   }
+  return null;
 }
 
 function persistTabs() {
-  try {
-    sessionStorage.setItem(TABS_STORE, JSON.stringify({
-      tabs: S.tabs,
-      routes: S.tabRoutes,
-      active: S.storyId,
-    }));
-  } catch (_) { /* sessionStorage 不可用时忽略 */ }
+  const data = JSON.stringify({
+    tabs: S.tabs,
+    routes: S.tabRoutes,
+    active: S.tabs.includes(S.storyId) ? S.storyId : null,
+  });
+  for (const name of ["sessionStorage", "localStorage"]) {
+    try { window[name].setItem(TABS_STORE, data); }
+    catch (_) { /* The other store can still save the workspace. */ }
+  }
 }
 
 function routeRest() {
@@ -195,6 +224,7 @@ function captureTabRoute(sid = S.storyId) {
     rest: routeRest(),
     query: S.query,
     onlyUnpicked: S.onlyUnpicked,
+    shotProgress: S.shotProgress,
     trayQuery: S.trayQuery,
     promptMode: { ...S.promptMode },
     expanded: S.expanded,
@@ -473,13 +503,92 @@ async function editComfyPort(button) {
 
 async function loadJobs() {
   if (!S.storyId) { S.jobs = []; return; }
+  const sid = S.storyId;
   try {
-    const data = await api(`${storyBase()}/jobs`);
+    const data = await api(`${storyBase(sid)}/jobs`);
+    if (S.storyId !== sid) return;
     S.jobs = data.jobs || [];
-  } catch (_) {
-    S.jobs = [];
+  } catch (err) {
+    if (S.storyId === sid && $("#job-queue")?.open) $(".job-queue-status").textContent = err.message;
   }
   if (S.jobs.some(isActiveJob)) startJobPolling();
+  renderJobQueue();
+}
+
+function renderJobQueue() {
+  const active = S.jobs.filter(isActiveJob).length;
+  const trigger = $("#jobs-button");
+  if (trigger) {
+    trigger.disabled = !S.storyId;
+    trigger.textContent = active ? `生成队列 · ${active}` : "生成队列";
+  }
+  const queue = $("#job-queue");
+  if (!queue?.open) return;
+  const list = $(".job-queue-list", queue);
+  const focused = document.activeElement;
+  const filter = $("#jobs-filter").value;
+  const jobs = S.jobs.filter((job) => filter === "all" || (filter === "active" ? isActiveJob(job) : job.status === filter));
+  const shots = new Map(S.state.shots.map((shot) => [shot.code, shot]));
+  const grouped = new Map();
+  for (const job of jobs) {
+    const key = job.batch_id || job.id;
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(job);
+  }
+  $(".job-queue-story", queue).textContent = S.state.story?.title || S.storyId;
+  list.innerHTML = jobs.length ? [...grouped.values()].map((group) => `
+    <section class="job-group">
+      ${group[0].batch_id ? `<h3>批量生成 · ${fmtDate(group[0].created_at)} · ${group[0].batch_total || group.length} 个镜头</h3>` : ""}
+      ${group.map((job) => {
+        const shot = shots.get(job.code);
+        const file = shot && job.files.find((name) => shot.images.some((image) => image.file === name));
+        return `<article class="job-row">
+          <div>
+            <strong>${esc(shot ? `${shot.label} · ${shot.title}` : job.title)}</strong>
+            <div class="job-details">${esc(jobStatusText(job))}${job.files.length ? ` · ${job.files.length} 张` : ""}</div>
+            ${job.error || job.warning ? `<div class="job-error">${esc(job.error || job.warning)}</div>` : ""}
+          </div>
+          <div class="job-actions">
+            ${shot ? `<button class="btn tiny ghost" data-act="jobs-locate" data-job="${esc(job.id)}"
+              data-code="${esc(job.code)}" data-file="${esc(file || "")}">${file ? "查看候选图" : "定位镜头"}</button>` : ""}
+            ${shot && job.status === "error" ? `<button class="btn tiny" data-act="jobs-retry"
+              data-job="${esc(job.id)}" ${S.retryingJobs.has(job.id) ? "disabled" : ""}>用当前提示词重试</button>` : ""}
+          </div>
+        </article>`;
+      }).join("")}
+    </section>`).join("") : `<p class="job-empty">${filter === "all" ? "本次服务运行中还没有生成任务。" : "没有符合筛选的任务。"}</p>`;
+  if (focused?.dataset?.job) {
+    [...list.querySelectorAll("button")].find((button) => button.dataset.job === focused.dataset.job
+      && button.dataset.act === focused.dataset.act && !button.disabled)?.focus({ preventScroll: true });
+  }
+}
+
+async function retryGeneration(id) {
+  const original = S.jobs.find((job) => job.id === id && job.status === "error");
+  if (!original || S.retryingJobs.has(id)) return;
+  const sid = S.storyId;
+  const status = $("#job-queue .job-queue-status");
+  S.retryingJobs.add(id);
+  status.textContent = "正在重新提交…";
+  renderJobQueue();
+  try {
+    const body = { code: original.code, count: Math.max(1, original.count - original.files.length),
+      profile: original.profile };
+    if (original.size_override && original.size) [body.width, body.height] = original.size;
+    if (!original.files.length && original.seed != null) body.seed = original.seed;
+    const { job } = await post(`${storyBase(sid)}/generate`, body);
+    if (S.storyId !== sid) return;
+    S.jobs = [job, ...S.jobs];
+    status.textContent = "重试已加入队列。";
+    startJobPolling();
+    renderShotJobDots();
+    renderJobStatusOnly();
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    S.retryingJobs.delete(id);
+    renderJobQueue();
+  }
 }
 
 function startJobPolling() {
@@ -519,6 +628,7 @@ async function pollJobs() {
     if (sid !== S.storyId) return;
     const old = new Map((S.jobs || []).map((j) => [j.id, j]));
     S.jobs = data.jobs || [];
+    renderJobQueue();
     renderShotJobDots();
     let changed = false;
     const batchIds = new Set();
@@ -589,6 +699,7 @@ async function doGenerate(code, size = null) {
     return;
   }
   const profile = currentComfyProfile();
+  const sid = S.storyId;
   const body = { code, count: 1 };
   if (size) {
     body.width = size[0];
@@ -598,9 +709,11 @@ async function doGenerate(code, size = null) {
   const btn = document.querySelector(`[data-act="generate"][data-code="${code}"]`);
   if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
   try {
-    const data = await post(`${storyBase()}/generate`, body);
+    const data = await post(`${storyBase(sid)}/generate`, body);
+    if (S.storyId !== sid) return;
     if (data.job) {
       S.jobs = [data.job, ...(S.jobs || []).filter((j) => j.id !== data.job.id)];
+      renderJobQueue();
       toast(`已提交 ${code} 到 ComfyUI${profile ? ` · ${profile.label}` : ""}`);
       startJobPolling();
       renderJobStatusOnly();
@@ -879,7 +992,7 @@ function renderCopyStory() {
             <textarea id="copy-anchor-body" class="copy-desc" rows="4"
                       placeholder="留空由中文说明 + 英文提示词自动生成"></textarea></label>
         </details>
-        <p class="copy-note">会复制 structure.json 和 prompt-anchors.md；新故事从 0 张图开始，不复制旧图、导出和选择记录。旧画风前缀会自动检测。</p>
+        <p class="copy-note">会复制镜头台账、提示词锚点和镜头对白。新故事从 0 张图开始。旧画风前缀会自动检测。</p>
         <div id="copy-report" class="copy-report" hidden></div>
       </div>
       <div class="dialog-foot">
@@ -1021,11 +1134,27 @@ async function handleCopyAct(act) {
 /* edit guards                                                         */
 /* ------------------------------------------------------------------ */
 
+function syncPromptDraft(editing, clear = false) {
+  return writeDraft([storyBase(), "prompt", editing.code], editing.orig,
+    clear || editing.text === editing.orig ? null : editing.text);
+}
+
+function syncAnchorDraft(editing, clear = false) {
+  const { num, title, body, origTitle, origBody, after } = editing;
+  return writeDraft([storyBase(), "anchor", num], [origTitle, origBody],
+    clear || (title === origTitle && body === origBody) ? null : { title, body, after });
+}
+
+function draftLabel(dirty, stored = true) {
+  return !dirty ? "已同步" : stored ? "本机草稿 · 尚未提交" : "未提交 · 本机草稿保存失败";
+}
+
 async function guardEdit() {
   if (!S.editing) return true;
   const shot = S.state && S.state.shots.find((s) => s.code === S.editing.code);
   const orig = (shot && (shot.raw_prompt || shot.prompt)) || S.editing.orig;
   if (S.editing.text === orig) return true;
+  if (syncPromptDraft(S.editing)) return true;
   return showDialog({
     title: "放弃未保存的修改？",
     body: `${esc(S.editing.code)} 的提示词已经改动，但还没有写回 <b>structure.json</b>。离开后这些改动会丢失。`,
@@ -1037,6 +1166,7 @@ async function guardEdit() {
 
 async function leaveEdit() {
   if (!S.editing) return true;
+  if (S.saving) return false;
   if (!(await guardEdit())) return false;
   S.editing = null;
   return true;
@@ -1045,13 +1175,18 @@ async function leaveEdit() {
 async function leaveAnchorEdit() {
   const e = S.anchorEditing;
   if (!e) return true;
+  if (S.anchorSaving) return false;
   if (e.title === e.origTitle && e.body === e.origBody) {
+    S.anchorEditing = null;
+    return true;
+  }
+  if (syncAnchorDraft(e)) {
     S.anchorEditing = null;
     return true;
   }
   const ok = await showDialog({
     title: "放弃未保存的锚点修改？",
-    body: `${e.num == null ? "新锚点" : `锚点 §${e.num}`} 还没有写回 <b>prompt-anchors.md</b>，离开后改动会丢失。`,
+    body: `${e.num == null ? "新锚点" : `锚点 §${e.num}`} 还没有写回 <b>anchors/</b>，离开后改动会丢失。`,
     okText: "放弃修改",
     cancelText: "继续编辑",
     danger: true,
@@ -1070,7 +1205,8 @@ function startEdit(code) {
   const shot = S.state.shots.find((s) => s.code === code);
   if (!shot) return;
   const raw = shot.raw_prompt || shot.prompt || "";
-  S.editing = { code, text: raw, orig: raw };
+  const draft = readDraft([storyBase(), "prompt", code], raw);
+  S.editing = { code, text: draft ?? raw, orig: raw };
   S.expanded = false;
   renderView();
   const ta = $(".prompt-input");
@@ -1080,8 +1216,8 @@ function startEdit(code) {
   }
 }
 
-function cancelEdit() {
-  S.editing = null;
+async function cancelEdit() {
+  if (!(await leaveEdit())) return;
   renderView();
 }
 
@@ -1102,11 +1238,14 @@ function validatePrompt(text) {
 async function savePrompt(code) {
   const shot = S.state.shots.find((s) => s.code === code);
   if (!shot || !S.editing || S.editing.code !== code || S.saving) return;
-  const text = S.editing.text;
+  const edit = S.editing;
+  const sid = S.storyId;
+  const text = edit.text;
   const bad = validatePrompt(text);
   if (bad) { toast(bad, "warn"); return; }
   const orig = shot.raw_prompt || shot.prompt || "";
   if (text.replace(/\s+$/, "") === orig.replace(/\s+$/, "")) {
+    syncPromptDraft(S.editing, true);
     S.editing = null;
     renderView();
     toast("提示词没有改动");
@@ -1115,7 +1254,9 @@ async function savePrompt(code) {
   S.saving = true;
   renderView();
   try {
-    const st = await post(`${storyBase()}/prompt`, { code, prompt: text });
+    const st = await post(`${storyBase(sid)}/prompt`, { code, prompt: text });
+    writeDraft([storyBase(sid), "prompt", edit.code], edit.orig, null);
+    if (S.storyId !== sid) return;
     S.state = st;
     S.editing = null;
     render();
@@ -1242,8 +1383,9 @@ function render() {
   $("#anchor-count").textContent = st.anchors ?? 0;
   $("#hint").textContent = {
     shots: "点左侧镜头查看候选图；点「设为定稿」锁定一张",
-    tray: "严格包含匹配失败的图按组归入镜头",
-    anchors: "锚点写回本故事的 prompt-anchors.md",
+    dialogue: "按镜头查看和修改对白",
+    tray: "未分配的图片可按组归入镜头",
+    anchors: "锚点写回本故事的 anchors/",
     export: "把当前定稿复制到本故事的导出目录",
     knowledge: "只读的通用知识，不属于任何故事",
   }[S.tab] || "";
@@ -1265,8 +1407,8 @@ function renderTabs() {
 function syncSideInputs() {
   const search = $("#search");
   if (search && search.value !== S.query) search.value = S.query;
-  const only = $("#only-unpicked");
-  if (only) only.checked = S.onlyUnpicked;
+  const progress = $("#shot-progress");
+  if (progress) progress.value = S.shotProgress;
   const anchorSearch = $("#anchor-search");
   if (anchorSearch && anchorSearch.value !== S.anchorQuery) anchorSearch.value = S.anchorQuery;
 }
@@ -1287,7 +1429,7 @@ function renderSidebar() {
   } else if (mode === "anchors") {
     renderAnchorList();
     $("#side-foot").innerHTML = `
-      <p>锚点只在当前故事内生效，写回 <b>prompt-anchors.md</b>。</p>
+      <p>锚点只在当前故事内生效，写回 <b>anchors/</b>。</p>
       <p>数字不自动重排；删除被引用的锚点会提示风险。</p>`;
   } else {
     renderKnowList();
@@ -1318,6 +1460,7 @@ async function manageStructure(action, el) {
     const options = S.state.acts.map((item) =>
       `<option value="${esc(item.id)}" ${item.id === shot.act_id ? "selected" : ""}>第 ${item.position} 幕 · ${esc(item.title)}</option>`
     ).join("");
+    if (action === "update-shot") await ensureAnchors();
     const inputs = action === "move-shot"
       ? `<label>目标幕 <select class="select" name="act_id">${options}</select></label>
          <label>目标位置 <input class="input" name="position" type="number" min="1" placeholder="留空移到末尾"></label>`
@@ -1326,7 +1469,8 @@ async function manageStructure(action, el) {
           `<label>${label}<textarea class="input" name="${key}">${esc(shot[key])}</textarea></label>`).join("");
     const fields = await showDialog({
       title: action === "move-shot" ? "移动镜头" : "编辑镜头资料",
-      body: `<form id="structure-form" class="structure-fields">${inputs}</form>`,
+      body: `<form id="structure-form" class="structure-fields">${inputs}${action === "update-shot" && S.anchors.sections.length ? `<fieldset><legend>引用锚点</legend>${S.anchors.sections.map(a =>
+        `<label><input type="checkbox" name="anchor:${esc(a.src)}" ${shot.anchor_links.includes(a.src) ? "checked" : ""}> ${esc(a.title)}</label>`).join("")}</fieldset>` : ""}</form>`,
       form: true,
     });
     if (!fields) return;
@@ -1334,6 +1478,8 @@ async function manageStructure(action, el) {
       body.act_id = fields.act_id;
       if (fields.position !== "") body.index = Number(fields.position) - 1;
     } else {
+      body.anchor_links = S.anchors.sections.filter(a => fields["anchor:" + a.src]).map(a => a.src);
+      for (const link of body.anchor_links) delete fields["anchor:" + link];
       body.panel = fields;
     }
   }
@@ -1345,21 +1491,38 @@ async function manageStructure(action, el) {
   toast("已保存");
 }
 
+function visibleShots() {
+  const query = S.query.trim().toLowerCase();
+  return (S.state?.shots || []).filter((shot) => {
+    if (S.onlyUnpicked && shot.picked) return false;
+    if (S.shotProgress === "review" && (shot.picked || !shot.images.length)) return false;
+    if (S.shotProgress === "picked" && !shot.picked) return false;
+    if (S.shotProgress === "layout" && !shotNeedsLayout(shot)) return false;
+    return !query || `${shot.label} ${shot.code} ${shot.title} ${shot.status}`.toLowerCase().includes(query);
+  });
+}
+
+function toggleShotSelection(shots) {
+  const remove = shots.every((shot) => S.selectedCodes.has(shot.code));
+  for (const { code } of shots) {
+    if (remove) S.selectedCodes.delete(code);
+    else S.selectedCodes.add(code);
+  }
+  renderShotSelection();
+  renderBatchBar();
+}
+
 function renderShotList() {
   const el = $("#shot-list");
   if (!S.state) { el.innerHTML = `<div class="side-empty">加载中…</div>`; return; }
   const valid = new Set(S.state.shots.map((s) => s.code));
   S.selectedCodes = new Set([...S.selectedCodes].filter((code) => valid.has(code)));
   const q = S.query.trim().toLowerCase();
-  const shots = S.state.shots.filter((s) => {
-    if (S.onlyUnpicked && s.picked) return false;
-    if (!q) return true;
-    return `${s.label} ${s.code} ${s.title} ${s.status}`.toLowerCase().includes(q);
-  });
+  const shots = visibleShots();
   let html = '<div class="structure-toolbar"><span>故事结构</span><button class="structure-icon" data-act="structure-add-act" title="新增幕" aria-label="新增幕">＋</button></div>';
   for (const act of S.state.acts) {
     const visible = shots.filter((x) => x.act_id === act.id);
-    if ((q || S.onlyUnpicked) && !visible.length) continue;
+    if ((q || S.onlyUnpicked || (S.shotProgress && S.shotProgress !== "all")) && !visible.length) continue;
     const id = esc(act.id);
     html += `<section class="act-group" data-act-id="${id}"><div class="act-label" draggable="true" data-drag-act="${id}">
       <input type="checkbox" class="act-check" data-act-id="${id}" data-shot-count="${act.shot_count}"
@@ -1388,7 +1551,6 @@ function renderShotList() {
             <span class="count">${n || "—"}</span>
             <span class="dot ${s.picked ? "on" : ""}">${s.picked ? "✓" : ""}</span>
           </button>
-          <button class="structure-icon shot-delete danger-icon" data-act="ask-delete" data-code="${esc(s.code)}" title="删除镜头" aria-label="删除镜头">×</button>
         </div>`;
     }
     html += `<div class="act-drop" data-drop-act="${id}"></div></section>`;
@@ -1531,12 +1693,23 @@ function renderBatchBar() {
   const bar = $("#batch-bar");
   if (!bar) return;
   const count = (S.selectedCodes && S.selectedCodes.size) || 0;
+  const visible = visibleShots();
+  const visibleCount = visible.filter((shot) => S.selectedCodes.has(shot.code)).length;
+  const hidden = count - visibleCount;
   bar.hidden = S.tab !== "shots" || count === 0;
   const counter = $("#batch-count");
-  if (counter) counter.textContent = count ? `已选 ${count} 个` : "";
+  if (counter) counter.textContent = count ? `已选 ${count} 个${hidden > 0 ? ` · ${hidden} 个未显示` : ""}` : "";
   const all = !!(S.state && S.state.shots.length && count === S.state.shots.length);
   const selAll = $('[data-act="select-all-shots"]');
-  if (selAll) selAll.textContent = all ? "取消全选" : "全选";
+  if (selAll) {
+    selAll.textContent = all ? "取消全故事选择" : "选择全故事";
+    selAll.disabled = !S.state?.shots.length;
+  }
+  const selVisible = $('[data-act="select-visible-shots"]');
+  if (selVisible) {
+    selVisible.textContent = visible.length && visibleCount === visible.length ? "取消当前结果选择" : "选择当前结果";
+    selVisible.disabled = !visible.length;
+  }
   const gen = $('[data-act="batch-generate"]');
   if (gen) gen.disabled = !count || !!(S.comfy && !S.comfy.configured);
 }
@@ -1550,6 +1723,15 @@ async function doBatchGenerate() {
     return;
   }
   const profile = currentComfyProfile();
+  const sid = S.storyId;
+  const visibleCodes = new Set(visibleShots().map((shot) => shot.code));
+  const hidden = codes.filter((code) => !visibleCodes.has(code)).length;
+  if (hidden && !await showDialog({
+    title: "生成所选镜头",
+    body: `将提交 ${codes.length} 个镜头，其中 ${hidden} 个未显示在当前筛选结果里。`,
+    okText: "全部提交",
+  })) return;
+  if (sid !== S.storyId) return;
   const body = { codes, count: 1 };
   if (profile) body.profile = profile.id;
   const btn = document.querySelector('[data-act="batch-generate"]');
@@ -1558,11 +1740,13 @@ async function doBatchGenerate() {
     btn.textContent = "提交中…";
   }
   try {
-    const res = await post(`${storyBase()}/generate-batch`, body);
+    const res = await post(`${storyBase(sid)}/generate-batch`, body);
+    if (sid !== S.storyId) return;
     const jobs = res.jobs || [];
     for (const job of jobs) {
       S.jobs = [job, ...(S.jobs || []).filter((j) => j.id !== job.id)];
     }
+    renderJobQueue();
     if (jobs.length) {
       toast(`已提交 ${jobs.length} 个镜头${profile ? ` · ${profile.label}` : ""}`);
       startJobPolling();
@@ -1635,6 +1819,7 @@ function prettyPrompt(prompt) {
 function renderView() {
   if (!S.state) return;
   if (S.tab === "tray") renderTray();
+  else if (S.tab === "dialogue") renderDialogueView();
   else if (S.tab === "anchors") renderAnchorsView();
   else if (S.tab === "export") renderExportView();
   else if (S.tab === "knowledge") renderKnowledgeView();
@@ -1676,11 +1861,11 @@ function renderShot() {
     const picked = shot.picked === img.file;
     return `
       <article class="card ${picked ? "picked" : ""}">
-        <div class="thumb-wrap" data-act="zoom" data-scope="shot" data-id="${esc(shot.code)}" data-file="${esc(img.file)}">
+        <button type="button" class="thumb-wrap zoom-thumb" data-act="zoom" data-scope="shot" data-id="${esc(shot.code)}" data-file="${esc(img.file)}" aria-label="查看候选图 ${esc(img.file)}">
           <img loading="lazy" src="${storyBase()}/thumb/${enc(img.file)}" alt="${esc(img.file)}">
           ${picked ? `<span class="badge ok">定稿</span>` : ""}
           ${img.attached === "manual" ? `<span class="badge manual">手动</span>` : ""}
-        </div>
+        </button>
         <div class="card-body">
           <div class="file" title="${esc(img.file)}">${esc(img.file)}</div>
           <div class="meta">${img.w}×${img.h}${img.seed != null ? ` · seed ${img.seed}` : ""} · ${esc(img.source || "未知")} · ${fmtDate(img.mtime)}</div>
@@ -1717,6 +1902,7 @@ function renderShot() {
         <span class="chip ${statusClass(shot.status)}">${esc(shot.status)}</span>
         <span class="chip ${shot.images.length ? "" : "warn"}">${shot.images.length} 张候选</span>
         <span class="chip ${shot.picked ? "ok" : ""}">${shot.picked ? "已定稿" : "未定稿"}</span>
+        <button class="btn tiny" data-act="shot-dialogue" data-code="${esc(shot.code)}">编辑镜头对白</button>
         <span class="gen-split">
           <button class="btn tiny primary gen-btn" data-act="generate" data-code="${esc(shot.code)}"
                   ${editing ? "disabled" : ""}
@@ -1746,18 +1932,23 @@ function renderShot() {
             <button class="btn tiny ghost" data-act="copy-prompt" data-code="${esc(shot.code)}">复制</button>
             <button class="btn tiny ghost" data-act="toggle-expand">${S.expanded ? "收起" : "展开"}</button>
             <button class="btn tiny ghost" data-act="edit-prompt" data-code="${esc(shot.code)}">编辑</button>
-            <button class="btn tiny ghost" data-act="structure-update-shot" data-code="${esc(shot.code)}">编辑资料</button>
-            <button class="btn tiny ghost" data-act="structure-move-shot" data-code="${esc(shot.code)}">移动镜头</button>
-            <button class="btn tiny ghost" data-act="add-p" data-code="${esc(shot.code)}">＋ 插入镜头</button>
-            <button class="btn tiny danger ghost" data-act="ask-delete" data-code="${esc(shot.code)}">删除镜头</button>`}
+            <details class="shot-actions-menu"><summary class="btn tiny ghost" aria-label="更多镜头操作">⋯</summary>
+              <div>
+                <button class="btn tiny ghost" data-act="structure-update-shot" data-code="${esc(shot.code)}">编辑资料</button>
+                <button class="btn tiny ghost" data-act="structure-move-shot" data-code="${esc(shot.code)}">移动镜头</button>
+                <button class="btn tiny ghost" data-act="add-p" data-code="${esc(shot.code)}">插入镜头</button>
+                <button class="btn tiny danger ghost" data-act="ask-delete" data-code="${esc(shot.code)}">删除镜头</button>
+              </div>
+            </details>`}
         </div>
       </div>
       ${editing ? `
-        <textarea class="prompt-input" data-code="${esc(shot.code)}" spellcheck="false"
+        <textarea class="prompt-input" data-code="${esc(shot.code)}" spellcheck="false" ${S.saving ? "disabled" : ""}
                   aria-label="编辑台账提示词">${esc(S.editing.text)}</textarea>
         <div class="editor-foot">
-          <span class="editor-note">保存会直接写回 <b>structure.json</b>，并自动备份到 .state/backups/。Ctrl+Enter 保存，Esc 取消。</span>
-          <button class="btn tiny ghost" data-act="cancel-edit" ${S.saving ? "disabled" : ""}>取消</button>
+          <span class="editor-note"><span id="prompt-draft-status" role="status">${draftLabel(S.editing.text !== S.editing.orig)}</span> · Ctrl+S 保存</span>
+          <button class="btn tiny ghost" data-act="discard-prompt" ${S.saving ? "disabled" : ""}>放弃草稿</button>
+          <button class="btn tiny ghost" data-act="cancel-edit" ${S.saving ? "disabled" : ""}>关闭编辑</button>
           <button class="btn tiny primary" data-act="save-prompt" data-code="${esc(shot.code)}" ${S.saving ? "disabled" : ""}>
             ${S.saving ? "保存中…" : "保存"}
           </button>
@@ -1770,19 +1961,70 @@ function renderShot() {
   `;
 }
 
-function shotOptions(selected) {
-  let out = `<option value="">选择镜头…</option>`;
-  let last = null;
-  for (const s of S.state.shots) {
-    if (s.act_id !== last) {
-      if (last) out += `</optgroup>`;
-      out += `<optgroup label="${esc(s.act)}">`;
-      last = s.act_id;
-    }
-    out += `<option value="${esc(s.code)}" ${s.code === selected ? "selected" : ""}>${esc(s.label)} · ${esc(s.title)}</option>`;
+function shotNeedsLayout(shot) {
+  const dialogue = S.dialogueOverview?.[shot.code];
+  return Boolean(shot.picked && dialogue?.items.length && !dialogue.laid_out.includes(shot.picked));
+}
+
+async function ensureDialogueOverview() {
+  const sid = S.storyId;
+  const data = await api(`${storyBase(sid)}/dialogue-overview`);
+  if (S.storyId === sid) S.dialogueOverview = data.shots;
+}
+
+function refreshDialogueAfterSave() {
+  if (S.tab === "dialogue" || S.shotProgress === "layout") {
+    ensureDialogueOverview().then(() => {
+      if (S.tab === "dialogue") renderDialogueView();
+      if (S.shotProgress === "layout") {
+        renderShotList();
+        renderBatchBar();
+      }
+    }).catch((err) => toast(err.message, "err"));
   }
-  if (last) out += `</optgroup>`;
-  return out;
+}
+
+function renderDialogueView() {
+  const shots = visibleShots();
+  const rows = shots.map((shot) => {
+    const items = S.dialogueOverview?.[shot.code]?.items || [];
+    return `<article class="dialogue-overview-shot">
+      <div class="dialogue-overview-head">
+        <strong>${esc(shot.label)} · ${esc(shot.title)}</strong>
+        <button class="btn tiny" data-act="shot-dialogue" data-code="${esc(shot.code)}">${items.length ? "编辑对白" : "添加对白"}</button>
+        ${shot.picked ? `<button class="btn tiny ghost" data-act="dialogue-layout" data-code="${esc(shot.code)}"
+          >${shotNeedsLayout(shot) ? "确认定稿排版" : "查看定稿排版"}</button>` : ""}
+      </div>
+      ${items.length ? `<ol>${items.map((item) => `<li>${esc(item.text)}</li>`).join("")}</ol>` : '<p class="job-empty">暂无对白</p>'}
+    </article>`;
+  }).join("");
+  $("#view").innerHTML = `<div class="tray-head"><div class="tray-copy"><h2>镜头对白</h2></div></div>
+    ${S.dialogueOverview ? rows || '<p class="job-empty">当前筛选没有镜头</p>' : '<p class="job-empty">正在读取镜头对白…</p>'}`;
+}
+
+function assignmentOptions(query = "", selected = "") {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const recent = S.recentShot.get(S.storyId);
+  const matches = S.state.shots.filter((shot) => words.every((word) =>
+    `${shot.label} ${shot.title} ${shot.act}`.toLowerCase().includes(word)));
+  if (!words.length && recent) matches.sort((a, b) => Number(b.code === recent) - Number(a.code === recent));
+  return '<option value="">选择镜头…</option>' + matches.map((shot) =>
+    `<option value="${esc(shot.code)}" ${shot.code === selected ? "selected" : ""}>${esc(
+      `${shot.label} · ${shot.title}${shot.code === recent ? " · 最近归入" : ""}`)}</option>`).join("");
+}
+
+async function chooseAssignment(count) {
+  const sid = S.storyId;
+  const values = await showDialog({
+    title: count === 1 ? "归入镜头" : `归入 ${count} 张图`,
+    okText: "归入",
+    form: true,
+    body: `<form id="shot-assignment-form" class="structure-fields">
+      <label>搜索镜头<input class="input" id="assignment-query" placeholder="镜头编号、标题或幕" autofocus autocomplete="off"></label>
+      <label>目标镜头<select id="assignment-target" class="select" name="code" required>${assignmentOptions()}</select></label>
+    </form>`,
+  });
+  return sid === S.storyId && values ? values.code : null;
 }
 
 function renderTray() {
@@ -1794,7 +2036,7 @@ function renderTray() {
     <div class="tray-head">
       <div class="tray-copy">
         <h2>未匹配图片 <span class="pill">${st.unmatched}</span></h2>
-        <p>严格按包含关系匹配：图内提示词必须完整包含当前台账提示词。匹配不上就留在这里，不做相似度兜底。<br>
+        <p>
            按内嵌提示词分组，一次把一整组手动归入某个镜头。</p>
       </div>
       <input id="tray-search" class="input" value="${esc(S.trayQuery)}" placeholder="搜索未匹配提示词…" autocomplete="off">
@@ -1825,12 +2067,11 @@ function renderTray() {
         <div class="group-main">
           <div class="group-top">
             <span class="count-badge">${n} 张</span>
-            <span class="dim">同一段图内提示词</span>
+            <span class="dim">同一段图内提示词</span>${g.suggested ? `<span class="dim">建议镜头 · ${esc(S.state.shots.find(s => s.code === g.suggested)?.label || "")}</span>` : ""}
           </div>
           <div class="group-prompt" title="${esc(excerpt)}">${esc(excerpt)}</div>
           <div class="group-actions">
-            <select class="select" data-group="${g.id}">${shotOptions("")}</select>
-            <button class="btn tiny" data-act="assign-group" data-group="${g.id}">归入此镜头</button>
+            <button class="btn tiny" data-act="assign-group" data-group="${g.id}">归入镜头</button>
             <button class="btn tiny ghost" data-act="copy-group" data-group="${g.id}">复制提示词</button>
             <button class="btn tiny ghost" data-act="zoom" data-scope="group" data-id="${g.id}" data-file="${esc(g.files[0].file)}">查看大图</button>
           </div>
@@ -1873,6 +2114,8 @@ function startAnchorEdit(num) {
     origTitle: sec.title,
     origBody: sec.body,
   };
+  const draft = readDraft([storyBase(), "anchor", num], [sec.title, sec.body]);
+  if (draft) Object.assign(S.anchorEditing, draft);
   render();
   const t = $("#anchor-title");
   if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); }
@@ -1887,6 +2130,8 @@ function startAnchorAdd() {
     origBody: "",
     after: S.anchorSel,
   };
+  const draft = readDraft([storyBase(), "anchor", null], ["", ""]);
+  if (draft) Object.assign(S.anchorEditing, draft);
   render();
   const t = $("#anchor-title");
   if (t) t.focus();
@@ -1912,9 +2157,10 @@ async function saveAnchor() {
       S.anchorSel = e.num;
     }
     S.anchors = res;
+    syncAnchorDraft(e, true);
     S.anchorEditing = null;
     render();
-    toast(`已写回 prompt-anchors.md${res.backup ? ` · 备份 ${shortPath(res.backup)}` : ""}`);
+    toast(`已写回 anchors/${res.backup ? ` · 备份 ${shortPath(res.backup)}` : ""}`);
   } catch (err) {
     toast(err.message || String(err), "err");
   } finally {
@@ -1929,7 +2175,7 @@ async function askDeleteAnchor(num) {
   const refs = sec.ref_codes || [];
   const ok = await showDialog({
     title: `删除锚点 §${num}？`,
-    body: `将从 <b>prompt-anchors.md</b> 删除「${esc(sec.title)}」。`
+    body: `将从 <b>anchors/</b> 删除「${esc(sec.title)}」。`
       + (refs.length
         ? `<br><b>它仍被 ${refs.length} 个镜头引用：</b>${esc(refs.join("、"))}。<br>删除后这些镜头会留下悬空引用，请先更新 structure.json。`
         : "<br>当前没有镜头引用它。"),
@@ -1965,7 +2211,7 @@ function renderAnchorsView() {
           <span class="code-big">${isNew ? "新增" : `§${e.num}`}</span>
           <h2>${isNew ? "新锚点" : esc(e.title || "编辑锚点")}</h2>
         </div>
-        <div class="chips"><span class="chip">写回 prompt-anchors.md</span></div>
+        <div class="chips"><span class="chip">写回 anchors/</span></div>
       </div>
       <section class="prompt-panel editing">
         <div class="panel-head">
@@ -1979,13 +2225,14 @@ function renderAnchorsView() {
           </label>
           <label class="form-row">
             <span>正文</span>
-            <textarea id="anchor-body" class="prompt-input anchor-input" spellcheck="false"
+            <textarea id="anchor-body" class="prompt-input anchor-input" spellcheck="false" ${S.anchorSaving ? "disabled" : ""}
                       placeholder="可直接拼进提示词的英文正文；支持 Markdown 代码块。">${esc(e.body)}</textarea>
           </label>
         </div>
         <div class="editor-foot">
-          <span class="editor-note">保存会直接写回 <b>prompt-anchors.md</b>，并自动备份到 .state/backups/。Ctrl+Enter 保存，Esc 取消。</span>
-          <button class="btn tiny ghost" data-act="anchor-cancel" ${S.anchorSaving ? "disabled" : ""}>取消</button>
+          <span class="editor-note"><span id="anchor-draft-status" role="status">${draftLabel(e.title !== e.origTitle || e.body !== e.origBody)}</span> · Ctrl+S 保存</span>
+          <button class="btn tiny ghost" data-act="discard-anchor" ${S.anchorSaving ? "disabled" : ""}>放弃草稿</button>
+          <button class="btn tiny ghost" data-act="anchor-cancel" ${S.anchorSaving ? "disabled" : ""}>关闭编辑</button>
           <button class="btn tiny primary" data-act="anchor-save" ${S.anchorSaving ? "disabled" : ""}>
             ${S.anchorSaving ? "保存中…" : "保存"}
           </button>
@@ -2006,7 +2253,7 @@ function renderAnchorsView() {
       ${preamble}
       <div class="empty big">
         <div class="empty-title">还没有锚点</div>
-        <p>把角色、衣装、场景、道具、画风等可复用片段沉淀成编号锚点，structure.json 里只用 §N 引用。</p>
+        <p>把角色、衣装、场景、道具、画风等可复用片段沉淀成编号锚点，可在镜头资料中勾选要引用的锚点。</p>
         <button class="btn primary" data-act="anchor-add">＋ 新增第一个锚点</button>
       </div>`;
     return;
@@ -2016,7 +2263,7 @@ function renderAnchorsView() {
   const refHtml = refs.length
     ? `<div class="anchor-refs"><span>被引用</span>${refs.map((c) =>
         `<button class="ref-chip" data-act="goto-shot" data-code="${esc(c)}">${esc(c)}</button>`).join("")}</div>`
-    : `<div class="anchor-refs"><span>引用</span><span class="dim">当前 structure.json 没有镜头引用 §${sec.num}</span></div>`;
+    : `<div class="anchor-refs"><span>引用</span><span class="dim">当前没有镜头引用 §${sec.num}</span></div>`;
 
   $("#view").innerHTML = `
     <div class="shot-head">
@@ -2050,15 +2297,80 @@ async function ensureExport() {
   S.exportInfo = await api(`${storyBase()}/export`);
 }
 
-async function doExport() {
-  const r = await post(`${storyBase()}/export`, {});
-  toast(`已导出 ${r.count} 张到 ${r.dir}`);
-  S.exportInfo = null;
-  if (S.tab === "export") {
-    try { await ensureExport(); } catch (_) { /* ignore */ }
-    render();
+function renderExportCheck() {
+  const panel = $("#export-check");
+  if (!panel) return;
+  const check = S.exportCheck;
+  const ready = check?.result;
+  const blocking = ready?.issues.filter((issue) => issue.blocking) || [];
+  const notices = ready?.issues.filter((issue) => !issue.blocking) || [];
+  const rows = (issues) => `<ul class="review-issues">${issues.map((issue) => `
+    <li>
+      <span><strong>${esc(issue.label)} · ${esc(issue.title)}</strong> <span>${esc(issue.message)}</span></span>
+      <button class="btn tiny ghost" data-act="export-fix" data-code="${esc(issue.code)}"
+              data-file="${esc(issue.file || "")}" data-item="${esc(issue.itemId || "")}">
+        ${issue.itemId ? "调整对白" : "定位镜头"}
+      </button>
+    </li>`).join("")}</ul>`;
+  panel.innerHTML = `
+    <div class="export-check-head">
+      <h3>本次导出</h3>
+      <label><input id="export-lettering" type="checkbox" ${S.exportLettering ? "checked" : ""}> 包含已保存的对白</label>
+      <button class="btn tiny ghost" data-act="export-check" ${check?.loading ? "disabled" : ""}>重新检查</button>
+      <button class="btn primary" data-act="export-run"
+        ${ready?.picked && !blocking.length && !S.exportBusy ? "" : "disabled"}>
+        ${S.exportBusy ? "导出中…" : "导出定稿"}
+      </button>
+    </div>
+    <div role="status" class="export-check-status">
+      ${check?.error ? esc(check.error) : ready
+        ? `可选定稿 ${ready.picked} 张${S.exportLettering ? ` · ${ready.lettered} 张含对白` : ""}${blocking.length ? ` · ${blocking.length} 项待修复` : ""}`
+        : "正在检查当前定稿…"}
+    </div>
+    ${blocking.length ? rows(blocking) : ""}
+    ${notices.length ? `<details class="export-notices"><summary>${notices.length} 项提醒</summary>${rows(notices)}</details>` : ""}`;
+}
+
+async function refreshExportCheck({ preserveControl = false } = {}) {
+  const sid = S.storyId;
+  const request = { loading: true };
+  S.exportCheck = request;
+  if (!preserveControl) renderExportCheck();
+  try {
+    const result = await api(`${storyBase(sid)}/export-check?lettering=${Number(S.exportLettering)}`);
+    if (S.exportCheck !== request) return;
+    S.exportCheck = { result };
+  } catch (err) {
+    if (S.exportCheck !== request) return;
+    S.exportCheck = { error: err.message };
   }
-  refreshLibraryQuiet();
+  if (sid !== S.storyId || S.tab !== "export") return;
+  const refocus = document.activeElement?.id === "export-lettering";
+  renderExportCheck();
+  if (refocus) $("#export-lettering")?.focus();
+}
+
+async function doExport() {
+  const sid = S.storyId;
+  const result = S.exportCheck?.result;
+  if (S.exportBusy || !result?.picked || result.issues.some((issue) => issue.blocking)) return;
+  S.exportBusy = true;
+  renderExportCheck();
+  try {
+    const r = await post(`${storyBase(sid)}/export`, { include_lettering: S.exportLettering });
+    toast(`已导出 ${r.count} 张${r.lettered_count ? `，其中 ${r.lettered_count} 张含对白` : ""}`);
+    if (S.storyId === sid) {
+      S.exportInfo = null;
+      if (S.tab === "export") await ensureExport();
+    }
+    refreshLibraryQuiet();
+  } catch (err) {
+    toast(err.message, "err");
+    if (S.storyId === sid && S.tab === "export") await refreshExportCheck();
+  } finally {
+    S.exportBusy = false;
+    if (S.tab === "export") renderExportView();
+  }
 }
 
 function exportItems() {
@@ -2067,6 +2379,12 @@ function exportItems() {
 
 function findExport(file) {
   return exportItems().find((m) => m.file === file) || null;
+}
+
+function exportImageUrl(item) {
+  return item.copied_to
+    ? `${storyBase()}/export-image/${enc(item.copied_to)}`
+    : `${storyBase()}/image/${enc(item.file)}`;
 }
 
 function renderExportView() {
@@ -2078,31 +2396,34 @@ function renderExportView() {
   const head = `
     <div class="tray-head">
       <div class="tray-copy">
-        <h2>定稿导出 <span class="pill">${items.length}</span></h2>
-        <p>把当前定稿复制到本故事的 <code>exports/final/</code>，同时生成 <code>manifest.json</code> 与 <code>选图清单.md</code>。<br>
-           ${esc(S.exportInfo.dir)}</p>
+        <h2>定稿导出</h2>
+        <p>${esc(S.exportInfo.dir)}</p>
       </div>
       <div class="export-actions">
         <button class="btn ghost" data-act="export-reveal">打开导出目录</button>
-        <button class="btn primary" data-act="export">重新导出</button>
       </div>
-    </div>`;
+    </div>
+    <section id="export-check" class="export-check" aria-label="导出预检"></section>`;
+  const renderWithCheck = (body) => {
+    $("#view").innerHTML = head + body;
+    renderExportCheck();
+    if (!S.exportCheck) refreshExportCheck();
+  };
 
   if (!items.length) {
-    $("#view").innerHTML = head + `
+    renderWithCheck(`
       <div class="empty big">
         <div class="empty-title">还没有导出内容</div>
-        <p>先在「按镜头」里给镜头设定稿，再点「重新导出」。</p>
-      </div>`;
+      </div>`);
     return;
   }
 
   const cards = items.map((m, idx) => `
     <article class="card">
-      <div class="thumb-wrap" data-act="zoom-export" data-index="${idx}" data-file="${esc(m.file)}">
-        <img loading="lazy" src="${storyBase()}/image/${enc(m.file)}" alt="${esc(m.file)}">
-        <span class="badge ok">定稿</span>
-      </div>
+      <button type="button" class="thumb-wrap zoom-thumb" data-act="zoom-export" data-index="${idx}" data-file="${esc(m.file)}" aria-label="查看 ${esc(m.label)} 导出图">
+        <img loading="lazy" src="${exportImageUrl(m)}" alt="${esc(m.file)}">
+        <span class="badge ok">${m.lettered ? "已嵌字" : "定稿"}</span>
+      </button>
       <div class="card-body">
         <div class="file"><span class="code-inline">${esc(m.label)}</span> ${esc(m.title)}</div>
         <div class="meta">${esc(m.file)}${m.seed ? ` · seed ${m.seed}` : ""}</div>
@@ -2113,7 +2434,7 @@ function renderExportView() {
       </div>
     </article>`).join("");
 
-  $("#view").innerHTML = head + `<div class="grid">${cards}</div>`;
+  renderWithCheck(`<h3 class="export-history-heading">上次导出 · ${items.length} 张</h3><div class="grid">${cards}</div>`);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2183,23 +2504,38 @@ function isPicked(code, file) {
   return !!shot && shot.picked === file;
 }
 
-function openLightbox(items, index, code, exportMode = false) {
+function openLightbox(items, index, code, exportMode = false, trigger = document.activeElement) {
   if (!items || !items.length) return;
+  const opener = S.lb?.opener || trigger;
   S.lb = {
     items,
     index: Math.max(0, Math.min(index, items.length - 1)),
     code: code || null,
     exportMode,
+    opener,
+    compare: null,
+    actualSize: false,
+    showLettering: false,
+    previews: new Map(),
   };
   $("#lightbox").hidden = false;
   renderLightbox();
+  $("#lightbox .lb-close")?.focus();
   syncLock();
 }
 
 function closeLightbox() {
+  const opener = S.lb?.opener;
+  const item = S.lb?.items[S.lb.index];
   S.lb = null;
   $("#lightbox").hidden = true;
   syncLock();
+  if (opener?.isConnected) opener.focus({ preventScroll: true });
+  else if (item && S.state) {
+    document.querySelectorAll("#view .zoom-thumb").forEach((button) => {
+      if (button.dataset.file === item.file) button.focus({ preventScroll: true });
+    });
+  }
 }
 
 function lbNav(delta) {
@@ -2208,6 +2544,61 @@ function lbNav(delta) {
   if (next < 0 || next >= S.lb.items.length) return;
   S.lb.index = next;
   renderLightbox();
+}
+
+function nextUnpickedShot(code) {
+  const shots = S.state?.shots || [];
+  const index = shots.findIndex((shot) => shot.code === code);
+  return shots.slice(index + 1).find((shot) => !shot.picked && shot.images.length);
+}
+
+function moveReviewToNext(code) {
+  const shot = nextUnpickedShot(code);
+  if (!shot) { toast("后续镜头暂无待选候选图"); return; }
+  const previous = S.lb;
+  S.selectedCode = shot.code;
+  render();
+  openLightbox(shot.images, 0, shot.code);
+  if (previous) {
+    S.lb.actualSize = previous.actualSize;
+    S.lb.showLettering = previous.showLettering;
+    renderLightbox();
+    $("#lightbox .lb-close")?.focus();
+  }
+}
+
+function fillReviewPreview(lb, info, img) {
+  const path = storyBase();
+  const fullSize = lb.actualSize;
+  const key = JSON.stringify([info.file, fullSize]);
+  if (!lb.previews.has(key)) {
+    if (lb.previews.size >= 4) lb.previews.delete(lb.previews.keys().next().value);
+    lb.previews.set(key, api(`${path}/lettering?file=${enc(info.file)}`).then((saved) =>
+      saved.items.length ? post(`${path}/lettering/preview`, {
+        file: info.file, items: saved.items, full_size: fullSize,
+      }) : null));
+  }
+  lb.previews.get(key).then((result) => {
+    if (!img.isConnected || S.lb !== lb || !lb.showLettering) return;
+    img.closest(".lb-pane").querySelector(".lb-frame-status").textContent = !result
+      ? "本镜头没有已保存的对白"
+      : result.overflow.length ? `${result.overflow.length} 段对白超出文字区` : "";
+    if (result) img.src = `data:image/png;base64,${result.png}`;
+  }).catch((err) => {
+    lb.previews.delete(key);
+    if (img.isConnected) img.closest(".lb-pane").querySelector(".lb-frame-status").textContent = err.message;
+  });
+}
+
+function syncReviewScroll(source, target) {
+  for (const [position, scrollSize, clientSize] of [
+    ["scrollLeft", "scrollWidth", "clientWidth"], ["scrollTop", "scrollHeight", "clientHeight"],
+  ]) {
+    const range = source[scrollSize] - source[clientSize];
+    if (range <= 0) continue;
+    const next = Math.round(source[position] / range * (target[scrollSize] - target[clientSize]));
+    if (Math.abs(target[position] - next) > 1) target[position] = next;
+  }
 }
 
 function renderLightbox() {
@@ -2219,47 +2610,89 @@ function renderLightbox() {
     ? "定稿导出"
     : item.attached === "manual" ? "手动归入" : item.attached === "auto" ? "自动匹配" : "未匹配";
   const picked = !lb.exportMode && code ? isPicked(code, item.file) : false;
+  const reviewing = !lb.exportMode && !!code;
+  const comparison = reviewing && lb.compare && lb.compare.file !== item.file;
+  const panes = comparison ? [lb.compare, item] : [item];
+  const focused = $("#lightbox").contains(document.activeElement) ? document.activeElement?.dataset?.act : "";
+  const shot = reviewing ? S.state.shots.find((entry) => entry.code === code) : null;
+  const next = reviewing && nextUnpickedShot(code);
 
   $("#lightbox").innerHTML = `
     <div class="lb-backdrop" data-act="lb-close"></div>
-    <div class="lb-stage">
-      <button class="lb-nav prev" data-act="lb-prev" ${lb.index === 0 ? "disabled" : ""}>‹</button>
-      <img src="${storyBase()}/image/${enc(item.file)}" alt="${esc(item.file)}">
-      <button class="lb-nav next" data-act="lb-next" ${lb.index === lb.items.length - 1 ? "disabled" : ""}>›</button>
-      <button class="lb-close" data-act="lb-close">×</button>
+    <div class="lb-stage ${reviewing ? "review-stage" : ""}">
+      <button class="lb-nav prev" aria-label="上一张" data-act="lb-prev" ${lb.index === 0 ? "disabled" : ""}>‹</button>
+      <div class="lb-panes ${lb.actualSize && reviewing ? "actual-size" : ""}">
+        ${panes.map((photo, i) => `<div class="lb-pane">
+          ${comparison ? `<span class="lb-frame-label">${i === 0 ? "对照" : "当前"} · ${esc(photo.file)}</span>` : ""}
+          <div class="lb-image-scroll" tabindex="${lb.actualSize ? "0" : "-1"}" aria-label="图片查看区域">
+            <img src="${lb.exportMode ? exportImageUrl(photo) : `${storyBase()}/image/${enc(photo.file)}`}" alt="${esc(photo.file)}"
+                 ${lb.actualSize && photo.w ? `style="width:${Number(photo.w)}px"` : ""}>
+          </div>
+          <span class="lb-frame-status" role="status">${lb.showLettering ? "正在生成对白预览…" : ""}</span>
+        </div>`).join("")}
+      </div>
+      <button class="lb-nav next" aria-label="下一张" data-act="lb-next" ${lb.index === lb.items.length - 1 ? "disabled" : ""}>›</button>
+      <button class="lb-close" aria-label="关闭预览" data-act="lb-close">×</button>
+      ${reviewing ? `<nav class="review-strip" aria-label="候选图">
+        ${lb.items.map((img, index) => `<button type="button" class="review-thumb" data-act="lb-photo" data-index="${index}"
+          aria-pressed="${index === lb.index}" title="${esc(img.file)}">
+          <img loading="lazy" src="${storyBase()}/thumb/${enc(img.file)}" alt="第 ${index + 1} 张 · ${esc(img.file)}">
+        </button>`).join("")}
+      </nav>` : ""}
     </div>
     <aside class="lb-side">
       <div class="lb-top">
-        <span class="lb-file" title="${esc(item.file)}">${esc(item.file)}</span>
+        <span class="lb-file" title="${esc(item.file)}">${esc(shot ? `${shot.label} · ${shot.title}` : item.file)}</span>
         <span class="chip ${status === "未匹配" ? "warn" : "ok"}">${status}</span>
       </div>
       <div class="lb-meta">${item.w}×${item.h}${item.seed != null ? ` · seed ${item.seed}` : ""} · ${esc(item.source || "未知")} · ${fmtDate(item.mtime)} · ${lb.index + 1}/${lb.items.length}</div>
 
       ${lb.exportMode ? "" : `
       <div class="lb-actions">
+        ${code ? '<button class="btn tiny" data-act="lb-lettering">编辑对白与排版</button>' : ""}
         ${code && !picked ? `<button class="btn tiny" data-act="lb-pick" data-code="${esc(code)}" data-file="${esc(item.file)}">设为定稿</button>` : ""}
         ${picked ? `<span class="chip ok">当前定稿</span>` : ""}
+        ${next ? `<button class="btn tiny primary" data-act="lb-review-next">${picked ? "下一未定稿镜头" : "定稿并继续"}</button>` : ""}
         ${item.attached ? `<button class="btn tiny ghost" data-act="lb-detach" data-file="${esc(item.file)}">移出镜头</button>` : ""}
       </div>
+      ${reviewing ? `<div class="lb-actions">
+        <button class="btn tiny ghost" data-act="lb-preview" aria-pressed="${lb.showLettering}">${lb.showLettering ? "查看原图" : "查看带对白"}</button>
+        <button class="btn tiny ghost" data-act="lb-actual" aria-pressed="${lb.actualSize}">${lb.actualSize ? "适应窗口" : "原图尺寸"}</button>
+        ${lb.items.length > 1 ? `<button class="btn tiny ghost" data-act="lb-compare" aria-pressed="${!!lb.compare}">${lb.compare ? "结束对比" : "并排对比"}</button>` : ""}
+      </div>` : ""}
 
       <div class="lb-assign">
-        <select id="lb-code" class="select">${shotOptions(code || "")}</select>
-        <button class="btn tiny" data-act="lb-assign" data-file="${esc(item.file)}">归入此镜头</button>
+        <button class="btn tiny ghost" data-act="lb-assign" data-file="${esc(item.file)}">${code ? "改归其他镜头" : "归入镜头"}</button>
       </div>`}
 
       <div class="lb-note ${lb.exportMode || item.contained ? "good" : "warn"}">
         ${lb.exportMode
-          ? "这是当前定稿导出到 exports/final/ 的原图。"
+          ? item.lettered ? "这是已嵌字的定稿导出图。" : "这是当前定稿的导出图。"
           : item.contained
             ? "图内提示词包含至少一条当前台账提示词。"
             : "图内提示词未包含任何当前台账提示词（旧版或改写版）。"}
       </div>
 
-      <h4>${lb.exportMode ? "定稿提示词" : "图内提示词"}
+      <details class="lb-inspector"><summary>${lb.exportMode ? "定稿提示词" : "图内提示词"}</summary>
+      <div class="lb-actions">
         <button class="btn tiny ghost" data-act="${lb.exportMode ? "copy-export" : "copy-embedded"}" data-file="${esc(item.file)}">复制</button>
-      </h4>
+      </div>
       <pre class="lb-prompt">${esc(item.embedded || item.prompt || "（没有读取到内嵌提示词）")}</pre>
+      </details>
     </aside>`;
+  const root = $("#lightbox");
+  const scrollers = root.querySelectorAll(".lb-image-scroll");
+  if (comparison && lb.actualSize) {
+    scrollers.forEach((frame, i) => frame.addEventListener("scroll", () => syncReviewScroll(frame, scrollers[1 - i])));
+  }
+  if (reviewing && lb.showLettering) {
+    scrollers.forEach((frame, i) => fillReviewPreview(lb, panes[i], frame.querySelector("img")));
+  }
+  const activeThumb = root.querySelector('.review-thumb[aria-pressed="true"]');
+  activeThumb?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  const keep = focused === "lb-photo" ? activeThumb
+    : focused ? root.querySelector(`button[data-act="${focused}"]:not(:disabled)`) : null;
+  keep?.focus({ preventScroll: true });
 }
 
 /* ------------------------------------------------------------------ */
@@ -2287,6 +2720,14 @@ function fallbackStory() {
   if (!S.lib || !S.lib.stories.length) return null;
   if (S.lib.default_story && validStory(S.lib.default_story)) return S.lib.default_story;
   return S.lib.stories[0].id;
+}
+
+function initialStoryRoute(stored) {
+  const requested = parseRoute();
+  if (validStory(requested.story)) return requested;
+  const story = validStory(stored?.active) ? stored.active : S.tabs[0] || fallbackStory();
+  const route = S.tabRoutes[story];
+  return { story, tab: route?.tab || "shots", rest: route?.rest || "" };
 }
 
 async function refreshLibraryQuiet() {
@@ -2332,13 +2773,20 @@ async function openRoute(route) {
     S.anchorSaving = false;
     S.anchorQuery = "";
     S.exportInfo = null;
+    S.exportCheck = null;
+    S.dialogueOverview = null;
     S.knowFile = null;
     S.query = stored.query || "";
     S.trayQuery = stored.trayQuery || "";
     S.onlyUnpicked = !!stored.onlyUnpicked;
+    S.shotProgress = stored.shotProgress || (S.onlyUnpicked ? "unpicked" : "all");
   }
 
   S.tab = TABS.includes(route.tab) ? route.tab : "shots";
+  if (S.tab === "export") S.exportCheck = null;
+  if (S.tab === "dialogue" || S.shotProgress === "layout") {
+    try { await ensureDialogueOverview(); } catch (err) { toast(err.message, "err"); }
+  }
 
   if (S.tab === "shots") {
     if (route.rest && S.state.shots.some((s) => s.code === route.rest)) {
@@ -2360,12 +2808,12 @@ async function openRoute(route) {
   }
 
   await loadJobs();
+  const scrollTop = S.tabRoutes[sid]?.scrollTop;
   render();
-  const stored = S.tabRoutes[sid] || {};
-  if (stored.scrollTop) {
+  if (scrollTop) {
     requestAnimationFrame(() => {
       const view = $("#view");
-      if (view) view.scrollTop = stored.scrollTop;
+      if (view && sid === S.storyId) view.scrollTop = scrollTop;
     });
   }
 }
@@ -2375,8 +2823,10 @@ async function setTab(tab) {
   if (!(await leaveAllEdits())) return;
   closeSizePicker();
   S.tab = tab;
+  if (tab === "export") S.exportCheck = null;
   try {
     if (tab === "anchors" && !S.anchors) await ensureAnchors();
+    if (tab === "dialogue") await ensureDialogueOverview();
     if (tab === "export" && !S.exportInfo) await ensureExport();
     if (tab === "knowledge" && !S.knowledge) await ensureKnowledge();
   } catch (err) {
@@ -2412,7 +2862,7 @@ function renderNoStories() {
   $("#view").innerHTML = `
     <div class="empty big">
       <div class="empty-title">还没有故事</div>
-      <p>每个故事都有独立的 structure.json、prompt-anchors.md、images/ 和 exports/。</p>
+      <p>每个故事都有独立的 structure.json、anchors/、images/ 和 exports/。</p>
       <button class="btn primary" data-act="manage-stories">创建第一个故事</button>
     </div>`;
 }
@@ -2433,8 +2883,8 @@ async function doPick(code, file) {
   S.state = await post(`${storyBase()}/pick`, { code, file });
   S.selectedCode = code;
   S.tab = "shots";
-  closeLightbox();
   render();
+  closeLightbox();
   toast(`已把 ${file} 定为 ${code} 的定稿`);
 }
 
@@ -2447,6 +2897,7 @@ async function doDetach(file) {
 
 async function doAssign(files, code) {
   S.state = await post(`${storyBase()}/assign`, { files, code });
+  S.recentShot.set(S.storyId, code);
   closeLightbox();
   render();
 }
@@ -2545,6 +2996,9 @@ async function handleManagerAct(act, el) {
 }
 
 document.addEventListener("click", async (e) => {
+  document.querySelectorAll(".shot-actions-menu[open]").forEach((menu) => {
+    if (!menu.contains(e.target) || e.target.closest("button")) menu.open = false;
+  });
   const el = e.target.closest("[data-act]");
   if (!el || el.disabled) return;
   const act = el.dataset.act;
@@ -2568,11 +3022,8 @@ document.addEventListener("click", async (e) => {
       await editComfyPort(el);
     } else if (act.startsWith("structure-")) {
       if (await leaveEdit()) await manageStructure(act.slice("structure-".length), el);
-    } else if (act === "select-all-shots") {
-      if (!S.state) return;
-      const all = S.state.shots.length && S.selectedCodes.size === S.state.shots.length;
-      S.selectedCodes = all ? new Set() : new Set(S.state.shots.map((s) => s.code));
-      renderShotList();
+    } else if (act === "select-all-shots" || act === "select-visible-shots") {
+      if (S.state) toggleShotSelection(act === "select-all-shots" ? S.state.shots : visibleShots());
       renderBatchBar();
     } else if (act === "batch-clear") {
       S.selectedCodes.clear();
@@ -2609,7 +3060,17 @@ document.addEventListener("click", async (e) => {
     } else if (act === "edit-prompt") {
       startEdit(el.dataset.code);
     } else if (act === "cancel-edit") {
-      if (!S.saving) cancelEdit();
+      if (!S.saving) await cancelEdit();
+    } else if (act === "discard-prompt" || act === "discard-anchor") {
+      if (!await showDialog({ title: "放弃本机草稿？", okText: "放弃草稿", danger: true })) return;
+      if (act === "discard-prompt" && S.editing) {
+        syncPromptDraft(S.editing, true);
+        S.editing = null;
+      } else if (act === "discard-anchor" && S.anchorEditing) {
+        syncAnchorDraft(S.anchorEditing, true);
+        S.anchorEditing = null;
+      }
+      render();
     } else if (act === "save-prompt") {
       await savePrompt(el.dataset.code);
     } else if (act === "ask-delete") {
@@ -2647,17 +3108,19 @@ document.addEventListener("click", async (e) => {
         const shot = S.state.shots.find((s) => s.code === id);
         if (!shot) return;
         const idx = shot.images.findIndex((i) => i.file === file);
-        openLightbox(shot.images, idx < 0 ? 0 : idx, shot.code);
+        openLightbox(shot.images, idx < 0 ? 0 : idx, shot.code, false, el);
       } else {
         const g = findGroup(id);
         if (!g) return;
         const idx = g.files.findIndex((i) => i.file === file);
-        openLightbox(g.files, idx < 0 ? 0 : idx, null);
+        openLightbox(g.files, idx < 0 ? 0 : idx, null, false, el);
       }
     } else if (act === "zoom-export") {
       const idx = Number(el.dataset.index) || 0;
       const items = exportItems().map((m) => ({
         file: m.file,
+        copied_to: m.copied_to,
+        lettered: m.lettered,
         w: m.width || 0,
         h: m.height || 0,
         seed: m.seed,
@@ -2667,12 +3130,12 @@ document.addEventListener("click", async (e) => {
         contained: true,
         embedded: m.embedded_prompt || m.prompt || "",
       }));
-      openLightbox(items, idx, null, true);
+      openLightbox(items, idx, null, true, el);
     } else if (act === "assign-group") {
       const g = findGroup(el.dataset.group);
-      const sel = document.querySelector(`select[data-group="${el.dataset.group}"]`);
-      const code = sel && sel.value;
-      if (!g || !code) { toast("先选择一个镜头", "warn"); return; }
+      if (!g) return;
+      const code = await chooseAssignment(g.files.length);
+      if (!code) return;
       await doAssign(g.files.map((f) => f.file), code);
       toast(`已归入 ${code}`);
     } else if (act === "copy-group") {
@@ -2700,9 +3163,49 @@ document.addEventListener("click", async (e) => {
       render();
       refreshLibraryQuiet();
       toast("已重新扫描");
+    } else if (act === "jobs-open") {
+      if (!S.storyId) return;
+      const queue = $("#job-queue");
+      $(".job-queue-status", queue).textContent = "";
+      queue.showModal();
+      renderJobQueue();
+      await loadJobs();
+    } else if (act === "jobs-close") {
+      $("#job-queue").close();
+    } else if (act === "jobs-refresh") {
+      await loadJobs();
+    } else if (act === "jobs-retry") {
+      await retryGeneration(el.dataset.job);
+    } else if (act === "jobs-locate") {
+      const shot = S.state.shots.find((shot) => shot.code === el.dataset.code);
+      if (!shot) return;
+      $("#job-queue").close();
+      if (!(await leaveAllEdits())) return;
+      S.tab = "shots";
+      S.selectedCode = shot.code;
+      render();
+      const idx = shot.images.findIndex((img) => img.file === el.dataset.file);
+      if (idx >= 0) openLightbox(shot.images, idx, shot.code);
     } else if (act === "export") {
-      el.disabled = true;
+      await setTab("export");
+    } else if (act === "export-check") {
+      await refreshExportCheck();
+    } else if (act === "export-run") {
       await doExport();
+    } else if (act === "export-fix") {
+      const shot = S.state.shots.find((shot) => shot.code === el.dataset.code);
+      if (!shot) return;
+      const image = shot.images.find((item) => item.file === el.dataset.file);
+      if (image && el.dataset.item) {
+        const base = storyBase();
+        await openLetteringEditor(base, { image, itemId: el.dataset.item, onSave: refreshExportCheck },
+          () => storyBase() === base && S.tab === "export");
+        return;
+      }
+      await setTab("shots");
+      if (S.tab !== "shots") return;
+      S.selectedCode = shot.code;
+      render();
     } else if (act === "export-reveal" || act === "reveal") {
       await post(`${storyBase()}/reveal`, {});
       toast("已打开目录");
@@ -2753,14 +3256,64 @@ document.addEventListener("click", async (e) => {
       lbNav(-1);
     } else if (act === "lb-next") {
       lbNav(1);
+    } else if (act === "lb-photo") {
+      lbNav(Number(el.dataset.index) - S.lb.index);
+    } else if (act === "lb-compare") {
+      const lb = S.lb;
+      if (lb.compare) lb.compare = null;
+      else {
+        lb.compare = lb.items[lb.index];
+        lb.index += lb.index < lb.items.length - 1 ? 1 : -1;
+      }
+      renderLightbox();
+    } else if (act === "lb-preview" || act === "lb-actual") {
+      const prop = act === "lb-preview" ? "showLettering" : "actualSize";
+      S.lb[prop] = !S.lb[prop];
+      renderLightbox();
+    } else if (act === "lb-review-next") {
+      const review = S.lb;
+      const item = review.items[review.index];
+      const sid = S.storyId;
+      el.disabled = true;
+      try {
+        if (!isPicked(review.code, item.file)) {
+          const state = await post(`${storyBase(sid)}/pick`, { code: review.code, file: item.file });
+          if (sid !== S.storyId) return;
+          S.state = state;
+        }
+        if (S.lb === review) moveReviewToNext(review.code);
+      } finally {
+        el.disabled = false;
+      }
+    } else if (act === "lb-lettering") {
+      const item = S.lb?.items[S.lb.index];
+      if (item) {
+        const base = storyBase();
+        const review = S.lb;
+        await openLetteringEditor(base, { image: item, onSave: () => {
+          review.previews.clear();
+          if (S.lb === review && review.showLettering) renderLightbox();
+          refreshDialogueAfterSave();
+        } }, () => storyBase() === base &&
+          S.lb?.items[S.lb.index]?.file === item.file && !S.lb.exportMode);
+      }
+    } else if (act === "shot-dialogue" || act === "dialogue-layout") {
+      const base = storyBase();
+      const code = el.dataset.code;
+      const tab = S.tab;
+      const shot = S.state.shots.find((shot) => shot.code === code);
+      const image = shot?.images.find((img) => img.file === shot.picked);
+      if (act === "dialogue-layout" && !image) return;
+      const scope = act === "dialogue-layout" ? { image } : { code };
+      await openLetteringEditor(base, { ...scope, onSave: refreshDialogueAfterSave }, () =>
+        storyBase() === base && S.tab === tab && (tab === "dialogue" || S.selectedCode === code));
     } else if (act === "lb-pick") {
       await doPick(el.dataset.code, el.dataset.file);
     } else if (act === "lb-detach") {
       await doDetach(el.dataset.file);
     } else if (act === "lb-assign") {
-      const sel = $("#lb-code");
-      const code = sel && sel.value;
-      if (!code) { toast("先选择一个镜头", "warn"); return; }
+      const code = await chooseAssignment(1);
+      if (!code) return;
       await doAssign([el.dataset.file], code);
       S.selectedCode = code;
       S.tab = "shots";
@@ -2777,22 +3330,33 @@ document.addEventListener("click", async (e) => {
 document.addEventListener("input", (e) => {
   const t = e.target;
   if (t.id === "anchor-body" && S.anchorEditing) {
-    S.anchorEditing.body = t.value;
+    const edit = S.anchorEditing;
+    edit.body = t.value;
+    $("#anchor-draft-status").textContent = draftLabel(edit.title !== edit.origTitle || edit.body !== edit.origBody, syncAnchorDraft(edit));
     const c = $("#anchor-char");
     if (c) c.textContent = `${t.value.length} 字符`;
   } else if (t.classList && t.classList.contains("prompt-input")) {
-    if (S.editing) S.editing.text = t.value;
+    if (S.editing) {
+      S.editing.text = t.value;
+      $("#prompt-draft-status").textContent = draftLabel(t.value !== S.editing.orig, syncPromptDraft(S.editing));
+    }
   } else if (t.id === "anchor-title" && S.anchorEditing) {
-    S.anchorEditing.title = t.value;
+    const edit = S.anchorEditing;
+    edit.title = t.value;
+    $("#anchor-draft-status").textContent = draftLabel(edit.title !== edit.origTitle || edit.body !== edit.origBody, syncAnchorDraft(edit));
   } else if (t.id === "search") {
     S.query = t.value;
     renderShotList();
-  } else if (t.id === "only-unpicked") {
-    S.onlyUnpicked = t.checked;
-    renderShotList();
+    renderBatchBar();
+    if (S.tab === "dialogue") renderDialogueView();
   } else if (t.id === "anchor-search") {
     S.anchorQuery = t.value;
     renderAnchorList();
+  } else if (t.id === "assignment-query") {
+    const select = $("#assignment-target");
+    const value = select.value;
+    select.innerHTML = assignmentOptions(t.value, value);
+    if (select.options.length === 2 && !select.value) select.selectedIndex = 1;
   } else if (t.id === "tray-search") {
     const pos = t.selectionStart;
     S.trayQuery = t.value;
@@ -2806,13 +3370,39 @@ document.addEventListener("input", (e) => {
 });
 
 document.addEventListener("submit", (e) => {
-  if (e.target.id !== "comfy-port-form") return;
+  if (!["comfy-port-form", "shot-assignment-form"].includes(e.target.id)) return;
   e.preventDefault();
   closeDialog(true);
 });
 
 document.addEventListener("change", (e) => {
-  if (e.target.id === "story-select") {
+  if (e.target.id === "shot-progress") {
+    const progress = e.target.value;
+    const sid = S.storyId;
+    const apply = () => {
+      if (sid !== S.storyId || e.target.value !== progress) return;
+      S.shotProgress = progress;
+      S.onlyUnpicked = progress === "unpicked";
+      renderShotList();
+      renderBatchBar();
+      if (S.tab === "dialogue") renderDialogueView();
+      captureTabRoute();
+      persistTabs();
+    };
+    if (progress === "layout") {
+      ensureDialogueOverview().then(apply).catch((err) => {
+        if (sid === S.storyId && e.target.value === progress) syncSideInputs();
+        toast(err.message, "err");
+      });
+    } else apply();
+  } else if (e.target.id === "jobs-filter") {
+    renderJobQueue();
+  } else if (e.target.id === "export-lettering") {
+    S.exportLettering = e.target.checked;
+    const run = $('[data-act="export-run"]');
+    if (run) run.disabled = true;
+    refreshExportCheck({ preserveControl: true });
+  } else if (e.target.id === "story-select") {
     switchStory(e.target.value);
   } else if (e.target.id === "comfy-profile") {
     S.comfyProfile = e.target.value;
@@ -2832,6 +3422,7 @@ document.addEventListener("change", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
+  if (document.getElementById("lettering-editor")?.open || document.getElementById("job-queue")?.open) return;
   if (S.dialog) {
     if (e.key === "Escape") {
       e.preventDefault();
@@ -2879,7 +3470,7 @@ document.addEventListener("keydown", (e) => {
     }
   }
   if (S.editing) {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    if ((e.ctrlKey || e.metaKey) && (e.key === "Enter" || e.key.toLowerCase() === "s")) {
       e.preventDefault();
       savePrompt(S.editing.code);
       return;
@@ -2891,7 +3482,7 @@ document.addEventListener("keydown", (e) => {
     }
   }
   if (S.anchorEditing) {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    if ((e.ctrlKey || e.metaKey) && (e.key === "Enter" || e.key.toLowerCase() === "s")) {
       e.preventDefault();
       saveAnchor();
       return;
@@ -2908,13 +3499,32 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   const tag = (e.target.tagName || "").toLowerCase();
+  if (e.key === "Tab") {
+    const controls = [...$("#lightbox").querySelectorAll("button:enabled, select, summary, [tabindex='0']")]
+      .filter((element) => element.getClientRects().length);
+    const boundary = e.shiftKey ? controls[0] : controls.at(-1);
+    if (!$("#lightbox").contains(e.target) || e.target === boundary) {
+      e.preventDefault();
+      (e.shiftKey ? controls.at(-1) : controls[0])?.focus();
+    }
+    return;
+  }
   if (tag === "input" || tag === "select" || tag === "textarea") return;
-  if (e.key === "ArrowLeft") lbNav(-1);
-  else if (e.key === "ArrowRight") lbNav(1);
+  if (e.target.closest?.(".lb-image-scroll")) return;
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    e.preventDefault();
+    lbNav(e.key === "ArrowLeft" ? -1 : 1);
+  }
 });
 
 window.addEventListener("resize", () => {
   if (S.sizePicker) closeSizePicker();
+});
+
+window.addEventListener("pagehide", () => {
+  if (!S.storyId || !S.state) return;
+  captureTabRoute();
+  persistTabs();
 });
 
 window.addEventListener("hashchange", async () => {
@@ -2954,16 +3564,7 @@ window.addEventListener("hashchange", async () => {
     for (const id of Object.keys(S.tabRoutes)) {
       if (!ids.has(id)) delete S.tabRoutes[id];
     }
-    const route = parseRoute();
-    if (!route.story && stored && validStory(stored.active)) route.story = stored.active;
-    if (route.story && validStory(route.story) && !S.tabs.includes(route.story)) {
-      S.tabs.push(route.story);
-    }
-    if (!S.tabs.length) {
-      const fb = fallbackStory();
-      if (fb) S.tabs.push(fb);
-    }
-    await openRoute(route);
+    await openRoute(initialStoryRoute(stored));
   } catch (err) {
     $("#view").innerHTML = `<div class="empty big">
       <div class="empty-title">加载失败</div>

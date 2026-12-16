@@ -30,7 +30,7 @@
 | `caption` | 必填非空字符串。第一句是独立画风句，随后写全局场景、人数、观看/阅读顺序、主次和共享光照 |
 | `meta` | 可选字符串数组，只放有用的媒介、题材；不放质量词和自动添加的画师 |
 | `palette` | 可选字符串数组，写全局配色 |
-| `canvas` | 可选，取值 `single`、`multi_panel` 或 `collage` |
+| `canvas` | 多格时默认写 `multi_panel`；单图可选 `single` 或 `collage` |
 
 `items` 中每一项：
 
@@ -140,7 +140,7 @@ no icons and no other interface elements.
 2. 在 Story Picker 项目根目录运行编译脚本。
 
 ```powershell
-python knowledge/skills/moss-image-prompt-enhancer/scripts/compile_prompt.py draft.json --output prompt.txt
+python .agents/skills/story-agent/scripts/compile_prompt.py draft.json --output prompt.txt
 ```
 
 3. 读回结果，核对主体、精确文字、人数、几何和画布尺寸。
@@ -168,4 +168,4 @@ python knowledge/skills/moss-image-prompt-enhancer/scripts/compile_prompt.py dra
 | 只写人物框，不写外观 | 角色身份缺失 | 每人 caption 独立绑定锚点 |
 | 只放 `text` 不给文字 caption | 缺少必要字段与排版意图 | 加字体、层级、颜色、载体描述 |
 
-完整双语示例见 `references/anime-template.md` §16；Layout 的人物、文字、多人和多格细则见其 §12–§13。
+完整双语示例见 `knowledge/MOSS二次元提示词模板.md` §16；Layout 的人物、文字、多人和多格细则见其 §12–§13。

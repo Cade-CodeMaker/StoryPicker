@@ -48,7 +48,7 @@ test("act selection includes hidden shots and preserves selections in other acts
     document: { addEventListener: (_, callback) => { onChange = callback; } },
   });
   const changeStart = source.indexOf('document.addEventListener("change",');
-  vm.runInContext(source.slice(source.indexOf("function renderShotList()"),
+  vm.runInContext(source.slice(source.indexOf("function visibleShots()"),
     source.indexOf("function renderShotJobDots()")), context);
   vm.runInContext(source.slice(changeStart, source.indexOf('document.addEventListener("keydown",', changeStart)), context);
 
@@ -79,4 +79,11 @@ test("act selection includes hidden shots and preserves selections in other acts
   assert.equal(visible.checked, false);
   assert.equal(second.checked, true);
   assert.equal(batchCount, 1);
+
+  context.toggleShotSelection(context.visibleShots());
+  assert.deepEqual([...S.selectedCodes].sort(), ["shot-1", "shot-3"]);
+  context.toggleShotSelection(S.state.shots);
+  assert.deepEqual([...S.selectedCodes].sort(), ["shot-1", "shot-2", "shot-3"]);
+  context.toggleShotSelection(context.visibleShots());
+  assert.deepEqual([...S.selectedCodes], ["shot-2"], "clearing current results preserves hidden selections");
 });

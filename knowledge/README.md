@@ -4,8 +4,7 @@
 
 | 文件 | 用途 |
 |---|---|
-| `MOSS二次元提示词模板_sfw版.md` | MOSS-Image 的 Caption / Layout 写词规范 |
-| `skills/moss-image-prompt-enhancer/` | 提示词增强 skill（含 `references/` 与 `scripts/compile_prompt.py`） |
+| `MOSS二次元提示词模板.md` | MOSS-Image 的 Caption / Layout 完整写词规范；Agent 统一从 `.agents/skills/story-agent/` 加载 |
 
 ## 约定
 

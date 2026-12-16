@@ -4,7 +4,7 @@
 Story Picker - 多故事本地工作台。
 
 - 一个服务管理 stories/ 下的全部故事；
-- 每个故事有自己的 structure.json、prompt-anchors.md、images/、exports/、.state/；
+- 每个故事有自己的 structure.json、shots/、anchors/、images/、exports/、.state/；
 - 通用知识在 knowledge/，只读。
 
 用法:
@@ -14,12 +14,12 @@ Story Picker - 多故事本地工作台。
 
 from __future__ import annotations
 
-import story_structure as structure
-
 import argparse
+import base64
 import copy
 import hashlib
 import http.client
+import io
 import json
 import os
 import random
@@ -36,15 +36,19 @@ import webbrowser
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import story_structure as structure
+import story_files
+from story_anchors import AnchorStore, AnchorsChanged, document as anchor_document, sections as anchor_sections
 
 try:
     from PIL import Image
 except ImportError:  # pragma: no cover
     sys.exit("缺少 Pillow，请先运行: pip install pillow")
 
+import lettering
+
 BASE = Path(__file__).resolve().parent
 WEB_DIR = BASE / "web"
-MISSING = object()
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 
@@ -52,13 +56,11 @@ class StoryChanged(Exception):
     """structure.json 在服务器上次扫描后被外部改过。"""
 
 
-class AnchorsChanged(Exception):
-    """prompt-anchors.md 在服务器上次读取后被外部改过。"""
+class LetteringChanged(Exception):
+    """图片对白在编辑器打开后被另一处保存。"""
 
 
-ANCHOR_RE = re.compile(r"^## (\d+)\.\s*(.+?)\s*$", re.M)
 ANCHOR_BLOCK_RE = re.compile(r"```(?:text)?\n(.*?)\n```", re.S)
-ANCHOR_REF_RE = re.compile(r"§\s*(\d+)")
 
 # --------------------------------------------------------------------------- #
 # structure.json
@@ -225,14 +227,6 @@ def _write_json(path: Path, data):
     os.replace(tmp, path)
 
 
-def _write_text_bytes(path: Path, text: str, crlf: bool):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = text.replace("\n", "\r\n").encode("utf-8") if crlf else text.encode("utf-8")
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
-
-
 def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -265,7 +259,7 @@ def style_prompt_text(shot: dict) -> str:
     """取一个镜头里承载画风的那段文本：Caption 取正文，Layout 取 summary.caption。"""
     prompt = shot.get("raw_prompt") or shot.get("prompt") or ""
     if not shot.get("is_layout"):
-        return prompt
+        return structure.caption_prompt_text(prompt)
     try:
         obj = json.loads(prompt)
     except Exception:
@@ -318,7 +312,7 @@ def _style_shot_strings(shots: list[dict]) -> list[str]:
 
 
 def collect_style_prefixes(shots: list[dict], anchors_text: str,
-                           explicit=None, anchor_num: int | None = None) -> list[dict]:
+                           explicit=None) -> list[dict]:
     """收集旧画风前缀。默认从所有提示词的公共前缀里取，不依赖锚点文本。"""
     strings = _style_shot_strings(shots)
     candidates: list[str] = []
@@ -331,13 +325,9 @@ def collect_style_prefixes(shots: list[dict], anchors_text: str,
     common = _trim_style_prefix(_common_prefix(strings))
     if len(common) >= 8:
         candidates.append(common)
-    if anchors_text and anchor_num is not None:
-        region = _anchor_region(anchors_text, anchor_num)
-        if region:
-            m, end = region
-            blocks = ANCHOR_BLOCK_RE.findall(anchors_text[m.start():end])
-            if blocks and len(blocks[0]) >= 8:
-                candidates.append(blocks[0].strip("\n"))
+    blocks = ANCHOR_BLOCK_RE.findall(anchors_text)
+    if blocks and len(blocks[0]) >= 8:
+        candidates.append(blocks[0].strip())
 
     seen = set()
     out = []
@@ -414,11 +404,17 @@ def replace_story_prompts(shots: list[dict], prefixes: list[str], new_prefix: st
             layout["non_leading"] += info.get("non_leading", 0)
         else:
             caption["total"] += 1
-            new_content, _ = _strip_leading_style(content, prefixes, new_prefix)
-            if new_content is None:
+            wrapped = structure.caption_wrapper_text(content)
+            source = wrapped if wrapped is not None else content
+            new_source, _ = _strip_leading_style(source, prefixes, new_prefix)
+            if new_source is None:
                 caption["anomalies"].append({"code": shot["id"], "reason": "镜头没有检测到旧画风前缀"})
                 continue
             caption["replaced"] += 1
+            new_content = (
+                json.dumps({"caption": new_source}, ensure_ascii=False, separators=(",", ": "))
+                if wrapped is not None else new_source
+            )
         shot["raw_prompt"] = new_content
     return {"caption_prompts": caption, "layout_prompts": layout}
 
@@ -449,57 +445,6 @@ def replace_h1_title(text: str, title: str, suffix: str) -> tuple[str, bool]:
     return text, False
 
 
-def _anchor_region(anchors_text: str, num: int):
-    matches = list(ANCHOR_RE.finditer(anchors_text))
-    for i, m in enumerate(matches):
-        if int(m.group(1)) == num:
-            end = matches[i + 1].start() if i + 1 < len(matches) else len(anchors_text)
-            return m, end
-    return None
-
-
-def find_style_anchor(anchors_text: str, style_values: list[str],
-                      explicit_num: int | None = None) -> tuple[int | None, str | None]:
-    if explicit_num is not None:
-        region = _anchor_region(anchors_text, int(explicit_num))
-        if not region:
-            raise ValueError(f"锚点 §{int(explicit_num)} 不存在")
-        return int(explicit_num), region[0].group(2).strip()
-
-    refs = []
-    for value in style_values:
-        refs.extend(int(n) for n in ANCHOR_REF_RE.findall(value))
-    if refs:
-        from collections import Counter
-        num = Counter(refs).most_common(1)[0][0]
-        region = _anchor_region(anchors_text, num)
-        if region:
-            return num, region[0].group(2).strip()
-
-    matches = list(ANCHOR_RE.finditer(anchors_text))
-    titled = [
-        (int(m.group(1)), m.group(2).strip())
-        for m in matches
-        if re.search(r"画风|style", m.group(2), re.I)
-    ]
-    if titled:
-        titled.sort(key=lambda item: item[0])
-        return titled[0]
-    return None, None
-
-
-def other_style_anchors(anchors_text: str, exclude_num: int | None) -> list[dict]:
-    out = []
-    for m in ANCHOR_RE.finditer(anchors_text):
-        num = int(m.group(1))
-        title = m.group(2).strip()
-        if exclude_num is not None and num == exclude_num:
-            continue
-        if re.search(r"画风|style|强化|Layout 写法", title, re.I):
-            out.append({"num": num, "title": title})
-    return out
-
-
 def build_style_anchor_body(style: dict) -> str:
     body = (style.get("anchor_body") or "").strip("\n")
     if body:
@@ -514,240 +459,6 @@ def build_style_anchor_body(style: dict) -> str:
     return "\n\n".join(parts)
 
 
-def replace_or_create_style_anchor(anchors_text: str, num: int | None,
-                                   title: str, body: str) -> tuple[str, dict]:
-    if num is not None:
-        region = _anchor_region(anchors_text, num)
-        if region:
-            m, end = region
-            matches = list(ANCHOR_RE.finditer(anchors_text))
-            index = next(i for i, x in enumerate(matches) if int(x.group(1)) == num)
-            seg = anchors_text[m.start():end]
-            has_sep = bool(re.search(r"\n-{3,}\s*$", seg))
-            new_seg = f"## {num}. {title}\n\n{body}\n\n"
-            if has_sep or index + 1 < len(matches):
-                new_seg += "---\n\n"
-            return (
-                anchors_text[: m.start()] + new_seg + anchors_text[end:],
-                {"action": "replace", "num": num, "title": title,
-                 "old_title": m.group(2).strip()},
-            )
-
-    nums = [int(m.group(1)) for m in ANCHOR_RE.finditer(anchors_text)]
-    num = max(nums) + 1 if nums else 1
-    base = anchors_text.rstrip("\n")
-    if base and not re.search(r"-{3,}\s*$", base):
-        base += "\n\n---"
-    new_text = (base + "\n\n" if base else "") + f"## {num}. {title}\n\n{body}\n\n---\n"
-    return new_text, {"action": "create", "num": num, "title": title, "old_title": None}
-
-
-# --------------------------------------------------------------------------- #
-# anchors: 每个故事自己的 prompt-anchors.md
-# --------------------------------------------------------------------------- #
-
-
-class AnchorStore:
-    def __init__(self, store: "Store"):
-        self.store = store
-        self.path = store.anchors_path
-        self.backup_dir = store.backup_dir
-        self.hash: str | None = None
-
-    # -- read --------------------------------------------------------------- #
-
-    def _normalize(self, raw: bytes):
-        text = raw.decode("utf-8")
-        crlf = "\r\n" in text
-        return text.replace("\r\n", "\n").replace("\r", "\n"), crlf
-
-    def _parse_text(self, text: str) -> dict:
-        matches = list(ANCHOR_RE.finditer(text))
-        preamble = (text[: matches[0].start()] if matches else text).strip("\n")
-        preamble = re.sub(r"\n*-{3,}\s*$", "", preamble).rstrip("\n")
-        sections = []
-        for i, m in enumerate(matches):
-            end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-            body = text[m.end():end].lstrip("\n").rstrip("\n")
-            # 章节之间的 --- 属于分隔符，不放进正文
-            body = re.sub(r"\n*-{3,}\s*$", "", body).rstrip("\n")
-            sections.append(
-                {
-                    "num": int(m.group(1)),
-                    "title": m.group(2).strip(),
-                    "body": body,
-                    "blocks": ANCHOR_BLOCK_RE.findall(body),
-                }
-            )
-        refs = self._refs()
-        for s in sections:
-            codes = refs.get(s["num"], [])
-            s["ref_codes"] = codes
-            s["ref_count"] = len(codes)
-        return {
-            "file": str(self.path),
-            "hash": self.hash,
-            "preamble": preamble,
-            "sections": sections,
-        }
-
-    def _refs(self) -> dict[int, list[str]]:
-        out = defaultdict(list)
-        for shot in structure.shots(structure.load(self.store.story_path)):
-            fields = [shot[k] for k in ("style", "role", "story", "notes", "raw_prompt")]
-            fields.extend(shot.get("details", {}).values())
-            for num in dict.fromkeys(ANCHOR_REF_RE.findall("\n".join(fields))):
-                out[int(num)].append(shot["code"])
-        return dict(out)
-
-    def load(self) -> dict:
-        with self.store.lock:
-            raw = self.path.read_bytes()
-            self.hash = hashlib.sha1(raw).hexdigest()
-            text, _ = self._normalize(raw)
-            return self._parse_text(text)
-
-    # -- write -------------------------------------------------------------- #
-
-    def _read_for_write(self):
-        raw = self.path.read_bytes()
-        digest = hashlib.sha1(raw).hexdigest()
-        if self.hash and digest != self.hash:
-            raise AnchorsChanged("prompt-anchors.md 已在外部修改，请先刷新再编辑")
-        text, crlf = self._normalize(raw)
-        return text, crlf, raw
-
-    def _backup(self, raw: bytes) -> Path:
-        self.backup_dir.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        dst = self.backup_dir / f"anchors-{stamp}.md"
-        n = 1
-        while dst.exists():
-            dst = self.backup_dir / f"anchors-{stamp}-{n}.md"
-            n += 1
-        dst.write_bytes(raw)
-        old = sorted(self.backup_dir.glob("anchors-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for p in old[20:]:
-            try:
-                p.unlink()
-            except OSError:
-                pass
-        return dst
-
-    def _write(self, text: str, crlf: bool, before: bytes) -> Path:
-        backup = self._backup(before)
-        out = text.replace("\n", "\r\n") if crlf else text
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        try:
-            with open(tmp, "w", encoding="utf-8", newline="") as f:
-                f.write(out)
-            os.replace(tmp, self.path)
-        except PermissionError:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise ValueError("prompt-anchors.md 被其他程序占用，请关闭编辑器后重试")
-        self.hash = hashlib.sha1(out.encode("utf-8")).hexdigest()
-        self.store.touch_meta()
-        return backup
-
-    @staticmethod
-    def _region(md: str, num: int):
-        matches = list(ANCHOR_RE.finditer(md))
-        for i, m in enumerate(matches):
-            if int(m.group(1)) == num:
-                end = matches[i + 1].start() if i + 1 < len(matches) else len(md)
-                return m, end, (int(m.group(1)), m.group(2).strip())
-        return None
-
-    def update(self, num: int, title: str | None = None, body: str | None = None) -> dict:
-        with self.store.lock:
-            text, crlf, raw = self._read_for_write()
-            found = self._region(text, num)
-            if not found:
-                raise ValueError(f"锚点 §{num} 不存在")
-            m, end, (_, old_title) = found
-            segment = text[m.end():end]
-            new_title = (title if title is not None else old_title).strip()
-            if not new_title:
-                raise ValueError("锚点标题不能为空")
-            if body is None:
-                new_body = re.sub(r"\n*-{3,}\s*$", "", segment.lstrip("\n").rstrip("\n")).rstrip("\n")
-            else:
-                new_body = body.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
-            is_last = end == len(text)
-            has_rule = bool(re.search(r"\n\s*-{3,}\s*$", segment))
-            section = f"## {num}. {new_title}\n\n{new_body.strip()}\n"
-            if has_rule:
-                section += "\n---\n"
-            if not is_last:
-                section += "\n"
-            new_text = text[: m.start()] + section + text[end:]
-            backup = self._write(new_text, crlf, raw)
-            return {**self._parse_text(new_text), "backup": str(backup)}
-
-    def create(self, title: str, body: str = "", after: int | None = None) -> dict:
-        title = (title or "").strip()
-        if not title:
-            raise ValueError("锚点标题不能为空")
-        with self.store.lock:
-            text, crlf, raw = self._read_for_write()
-            nums = [int(m.group(1)) for m in ANCHOR_RE.finditer(text)]
-            num = max(nums) + 1 if nums else 1
-            if num in nums:
-                raise ValueError(f"锚点 §{num} 已存在")
-            body = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
-            if not body.strip():
-                body = "（待填）"
-            block = f"## {num}. {title}\n\n{body}\n\n---\n"
-            if after is not None:
-                found = self._region(text, after)
-                if not found:
-                    raise ValueError(f"锚点 §{after} 不存在")
-                insert_at = found[1]
-                before = text[:insert_at].rstrip("\n")
-                if before and not before.endswith("---"):
-                    before += "\n\n---"
-                suffix = text[insert_at:].lstrip("\n")
-                new_text = before + "\n\n" + block + (("\n" + suffix) if suffix else "\n")
-            else:
-                before = text.rstrip("\n")
-                if before and not before.endswith("---"):
-                    before += "\n\n---"
-                new_text = (before + "\n\n" if before else "") + block + "\n"
-            backup = self._write(new_text, crlf, raw)
-            return {**self._parse_text(new_text), "backup": str(backup), "num": num}
-
-    def delete(self, num: int, force: bool = False) -> dict:
-        with self.store.lock:
-            text, crlf, raw = self._read_for_write()
-            found = self._region(text, num)
-            if not found:
-                raise ValueError(f"锚点 §{num} 不存在")
-            refs = self._refs().get(num, [])
-            if refs and not force:
-                raise ValueError(
-                    f"锚点 §{num} 仍被 {len(refs)} 个镜头引用：{', '.join(refs)}；确认删除请加 force"
-                )
-            m, end, _ = found
-            left = text[: m.start()].rstrip("\n")
-            right = text[end:].lstrip("\n")
-            if left and right:
-                if not left.endswith("---"):
-                    left += "\n\n---"
-                new_text = left + "\n\n" + right
-            else:
-                new_text = (left + "\n\n" + right).strip("\n") + "\n"
-            backup = self._write(new_text, crlf, raw)
-            return {**self._parse_text(new_text), "backup": str(backup)}
-
-
-# --------------------------------------------------------------------------- #
-# store: 一个故事
-# --------------------------------------------------------------------------- #
-
-
 class Store:
     def __init__(self, library: "Library", meta: dict):
         self.library = library
@@ -755,12 +466,11 @@ class Store:
         self.id = meta["id"]
         self.dir = library.story_dir(self.id)
         self.story_path = self.dir / "structure.json"
-        self.anchors_path = self.dir / (meta.get("anchors_file") or "prompt-anchors.md")
+        self.anchors_path = self.dir / "anchors"
         self.images_dir = self.dir / (meta.get("images") or "images")
         self.exports_root = self.dir / (meta.get("exports") or "exports")
         self.export_dir = self.exports_root / "final"
         self.state_dir = self.dir / ".state"
-        self.state_path = self.state_dir / "picks.json"
         self.cache_dir = self.state_dir / "cache"
         self.cache_path = self.cache_dir / "meta_cache_v2.json"
         self.backup_dir = self.state_dir / "backups"
@@ -769,10 +479,6 @@ class Store:
         self.story_hash = None
         self.payload = None
         self.meta_cache = _load_json(self.cache_path, {})
-        self.saved = _load_json(self.state_path, {"assignments": {}, "picks": {}})
-        self.saved.setdefault("assignments", {})
-        self.saved.setdefault("picks", {})
-        self.saved.setdefault("auto_assignments", {})
         self.anchors = AnchorStore(self)
 
     def touch_meta(self):
@@ -788,10 +494,6 @@ class Store:
             "state": str(self.state_dir),
         }
 
-    def save(self):
-        self.saved["updated_at"] = _now()
-        _write_json(self.state_path, self.saved)
-
     def _meta_key(self, p: Path) -> str:
         st = p.stat()
         return f"{p.name}|{st.st_mtime_ns}|{st.st_size}"
@@ -803,11 +505,9 @@ class Store:
 
     def scan(self) -> dict:
         with self.lock:
-            raw = self.story_path.read_bytes()
-            self.story_hash = hashlib.sha1(raw).hexdigest()
-            data = structure.validate(json.loads(raw))
+            data, _, self.story_hash = story_files.read(self.story_path)
+            structure.validate(data)
             shots = structure.shots(data)
-            valid_codes = {s["code"] for s in shots}
             self.images_dir.mkdir(parents=True, exist_ok=True)
             files = sorted(
                 [p for p in self.images_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS],
@@ -818,8 +518,7 @@ class Store:
             meta_cache = {}
             auto_count = 0
             manual_count = 0
-            auto_assignments = self.saved["auto_assignments"]
-            added_assignments = False
+            links = {record["src"]: (shot["id"], record) for shot in shots for record in shot["candidates"]}
             templates = {}
             for pid, label in (("native", "原生"), ("fast", "加速")):
                 try:
@@ -847,15 +546,12 @@ class Store:
                     "contained": bool(chosen["matched"]),
                 }
 
-                override = self.saved["assignments"].get(p.name, MISSING)
-                auto = auto_assignments.get(p.name)
-                if override is MISSING and p.name not in auto_assignments and chosen["matched"]:
-                    auto = auto_assignments[p.name] = chosen["matched"]
-                    added_assignments = True
-                code = override if override is not MISSING else auto
-                if code in valid_codes:
-                    manual = override not in (MISSING, None)
-                    img["attached"] = "manual" if manual else "auto"
+                relation = links.get(p.relative_to(self.dir).as_posix())
+                if relation:
+                    code, record = relation
+                    img["id"] = record["id"]
+                    img["attached"] = record["source"]
+                    manual = record["source"] == "manual"
                     if manual:
                         manual_count += 1
                     else:
@@ -864,7 +560,7 @@ class Store:
                 else:
                     img["attached"] = None
                     gid = hashlib.sha1((chosen["prompt"] or p.name).encode("utf-8")).hexdigest()[:12]
-                    g = groups.setdefault(gid, {"id": gid, "prompt": chosen["prompt"], "files": []})
+                    g = groups.setdefault(gid, {"id": gid, "prompt": chosen["prompt"], "suggested": chosen["matched"], "files": []})
                     g["files"].append(img)
 
             for g in groups.values():
@@ -873,18 +569,14 @@ class Store:
             out_shots = []
             for s in shots:
                 imgs = sorted(by_code.get(s["code"], []), key=lambda x: (x["mtime"], x["file"]))
-                picked = self.saved["picks"].get(s["code"])
-                if picked and not any(i["file"] == picked for i in imgs):
-                    picked = None
-                out_shots.append({**s, "images": imgs, "picked": picked})
+                picked = next((i["file"] for i in imgs if i["id"] == s["selected"]), None)
+                public = {k: v for k, v in s.items() if k not in ("candidates", "dialogue", "selected")}
+                out_shots.append({**public, "images": imgs, "picked": picked})
 
             group_list = sorted(groups.values(), key=lambda g: (-len(g["files"]), g["files"][0]["file"]))
             attached = auto_count + manual_count
             picked_count = sum(1 for s in out_shots if s["picked"])
-            try:
-                anchor_count = len(ANCHOR_RE.findall(self.anchors_path.read_text(encoding="utf-8")))
-            except Exception:
-                anchor_count = 0
+            anchor_count = len(data["anchors"])
             self.payload = {
                 "story": self.meta,
                 "story_path": str(self.story_path),
@@ -906,8 +598,6 @@ class Store:
                 "generated_at": time.time(),
             }
             self.meta_cache = meta_cache
-            if added_assignments:
-                self.save()
             _write_json(self.cache_path, meta_cache)
             return self.payload
 
@@ -916,49 +606,69 @@ class Store:
             return self.scan()
         return self.payload
 
-    def assign(self, files: list[str], code: str | None) -> dict:
-        if code is not None and not any(s["code"] == code for s in self.get()["shots"]):
-            raise ValueError("镜头不存在")
-        existing = {p.name for p in self.images_dir.iterdir() if p.is_file()}
-        with self.lock:
-            for f in files:
-                if f not in existing:
-                    continue
-                self.saved["assignments"][f] = code
-                for c, picked in list(self.saved["picks"].items()):
-                    if picked == f and c != code:
-                        del self.saved["picks"][c]
-            self.save()
-            self.touch_meta()
-        return self.scan()
+    def _set_images(self, files, code, source="manual", pick=False):
+        data, raw = self._read_story()
+        target = structure.find_shot(data, code)[1] if code is not None else None
+        for name in dict.fromkeys(files):
+            if safe_name(name) != name or not (self.images_dir / name).is_file():
+                raise ValueError("候选图片不存在")
+            src = (self.images_dir / name).relative_to(self.dir).as_posix()
+            record = next((r for r in data["unassigned"] if r["src"] == src), None)
+            if record:
+                data["unassigned"].remove(record)
+            for act in data["acts"]:
+                for shot in act["shots"]:
+                    previous = next((r for r in shot["candidates"] if r["src"] == src), None)
+                    if previous is None:
+                        continue
+                    record = previous
+                    if shot is not target:
+                        shot["candidates"].remove(record)
+                        if shot["selected"] == record["id"]:
+                            shot["selected"] = None
+                        if record["layout"]:
+                            record.setdefault("previous_layouts", {})[shot["id"]] = record["layout"]
+                        record["layout"] = {}
+            if target is not None:
+                record = record or story_files.image_record(src, source)
+                if not pick:
+                    record["source"] = source
+                if record not in target["candidates"]:
+                    record["source"] = source
+                    active = {line["id"] for line in target["dialogue"]}
+                    previous = record.get("previous_layouts", {}).pop(code, {})
+                    record["layout"] = {k: v for k, v in previous.items() if k in active}
+                    target["candidates"].append(record)
+                if pick:
+                    target["selected"] = record["id"]
+            elif record:
+                data["unassigned"].append(record)
+        self._commit_structure(data, raw)
 
-    def pick(self, code: str, file: str) -> dict:
-        if not (self.images_dir / file).is_file():
-            raise ValueError("图片不存在")
-        payload = self.get()
-        shot = next((s for s in payload["shots"] if s["code"] == code), None)
-        if shot is None:
-            raise ValueError("镜头不存在")
+    def assign(self, files, code):
         with self.lock:
-            if not any(i["file"] == file for i in shot["images"]):
-                self.saved["assignments"][file] = code
-            self.saved["picks"][code] = file
-            self.save()
-            self.touch_meta()
-        return self.scan()
+            self._set_images(files, code)
+            return self.scan()
+
+    def pick(self, code, file):
+        with self.lock:
+            self._set_images([file], code, pick=True)
+            return self.scan()
 
     def _read_story(self):
-        raw = self.story_path.read_bytes()
-        if self.story_hash and hashlib.sha1(raw).hexdigest() != self.story_hash:
-            raise StoryChanged("structure.json 已被外部修改，请重新扫描")
-        return structure.validate(json.loads(raw)), raw
+        data, raw, digest = story_files.read(self.story_path)
+        if self.story_hash and digest != self.story_hash:
+            raise StoryChanged("故事文件已被外部修改，请重新扫描")
+        return structure.validate(data), raw
 
     def _commit_structure(self, data, raw):
         structure.validate(data)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         backup = self.backup_dir / f"structure-{time.time_ns()}.json"
         backup.write_bytes(raw)
-        _write_json(self.story_path, data)
+        story_files.write(self.story_path, data)
+        self.story_hash = story_files.read(self.story_path)[2]
+        self.payload = None
         self.touch_meta()
         return backup
 
@@ -1001,38 +711,25 @@ class Store:
                 panel = self._shot_fields(body.get("panel") or {}, defaults, creating=True)
                 new_code = structure.insert_shot(data, act_id, panel, index)["id"]
             elif action == "delete-shot":
-                saved = self._delete_structure_shot(data, code)
+                removed = structure.delete_shot(data, code)
+                for record in removed["candidates"]:
+                    record["layout"] = {}
+                    data["unassigned"].append(record)
             else:
                 raise ValueError("未知结构操作")
+            if "anchor_links" in body:
+                links = body["anchor_links"]
+                valid = {a["src"] for a in data["anchors"]}
+                if action not in ("add-shot", "update-shot") or not isinstance(links, list) or any(
+                        not isinstance(link, str) or link not in valid for link in links):
+                    raise ValueError("无效的锚点链接")
+                structure.find_shot(data, new_code or code)[1]["anchor_links"] = list(dict.fromkeys(links))
             backup = self._commit_structure(data, raw)
-            if action == "delete-shot":
-                try:
-                    _write_json(self.state_path, saved)
-                except OSError:
-                    _write_text_bytes(self.story_path, raw.decode("utf-8"), False)
-                    raise
-                self.saved = saved
             state = self.scan()
             state["backup"] = str(backup)
             if new_code is not None:
                 state["new_code"] = new_code
             return state
-
-    def _delete_structure_shot(self, data, code):
-        structure.delete_shot(data, code)
-        shot = next(s for s in self.get()["shots"] if s["code"] == code)
-        saved = copy.deepcopy(self.saved)
-        for image in shot["images"]:
-            saved["assignments"][image["file"]] = None
-        saved["assignments"] = {
-            name: None if target == code else target for name, target in saved["assignments"].items()
-        }
-        saved["picks"].pop(code, None)
-        saved["auto_assignments"] = {
-            name: target for name, target in saved["auto_assignments"].items() if target != code
-        }
-        saved["updated_at"] = _now()
-        return saved
 
     @staticmethod
     def _shot_fields(panel, existing, creating=False):
@@ -1048,20 +745,26 @@ class Store:
         prompt = prompt.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
         if not fields["title"]:
             raise ValueError("镜头标题不能为空")
+        wrapped_caption = structure.caption_wrapper_text(prompt) is not None
         if "form" not in panel and ("prompt" in panel or creating):
-            fields["form"] = "Layout" if prompt.lstrip().startswith("{") else "Caption"
+            if wrapped_caption or not prompt.lstrip().startswith("{"):
+                fields["form"] = "Caption"
+            else:
+                fields["form"] = "Layout"
         if creating and not prompt.strip() and "form" not in panel:
             fields["form"] = "Caption"
         if fields["form"] not in ("Caption", "Layout"):
             raise ValueError("形式只能是 Caption 或 Layout")
         if fields["form"] == "Layout":
+            if wrapped_caption:
+                raise ValueError('{"caption":"..."} 包装只能按 Caption 保存')
             try:
                 if not isinstance(json.loads(prompt), dict):
                     raise ValueError()
             except ValueError:
                 raise ValueError("Layout 提示词必须是 JSON 对象") from None
-        elif prompt.lstrip().startswith("{"):
-            raise ValueError("Layout 提示词需要 Layout 形式")
+        elif prompt.lstrip().startswith("{") and not wrapped_caption:
+            raise ValueError('以 { 开头的提示词必须是 Layout JSON 或 {"caption":"..."} 包装')
         fields["raw_prompt"] = prompt
         return fields
 
@@ -1070,7 +773,160 @@ class Store:
             raise ValueError("提示词不能为空")
         return self.change_structure("update-shot", {"code": code, "panel": {"prompt": prompt}})
 
-    def export(self) -> dict:
+    def _lettering_image(self, file):
+        if (not isinstance(file, str) or not file or file != Path(file).name
+                or file.startswith(".") or Path(file).suffix.lower() not in IMAGE_EXTS):
+            raise ValueError("图片文件名无效")
+        path = self.images_dir / file
+        if not path.is_file():
+            raise ValueError("图片不存在")
+        return path
+
+    @staticmethod
+    def _lettering_revision(code, file, dialogue, layouts):
+        payload = (code, file, dialogue, layouts)
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("ascii")).hexdigest()
+
+    def _read_lettering(self):
+        data, _ = self._read_story()
+        return {shot["id"]: {"dialogue": shot["dialogue"], "images": {
+                    Path(r["src"]).name: r["layout"] for r in shot["candidates"] if r["layout"]}}
+                for act in data["acts"] for shot in act["shots"] if shot["dialogue"]}
+
+    def _lettering_scope(self, file, code):
+        if (file is None) == (code is None):
+            raise ValueError("请选择一张候选图或一个镜头")
+        shots = self.get()["shots"]
+        if file is not None:
+            self._lettering_image(file)
+            for shot in shots:
+                for image in shot["images"]:
+                    if image["file"] == file:
+                        return shot, image
+            raise ValueError("请先将图片归入镜头，再编辑对白")
+        shot = next((shot for shot in shots if shot["code"] == code), None)
+        if shot is None:
+            raise ValueError("镜头不存在")
+        return shot, None
+
+    def get_lettering(self, file=None, code=None):
+        with self.lock:
+            shot, image = self._lettering_scope(file, code)
+            code = shot["code"]
+            entry = self._read_lettering().get(code, {})
+            dialogue = entry.get("dialogue", [])
+            layouts = entry.get("images", {}).get(file, {})
+            items = lettering.combine(dialogue, layouts, image) if image else dialogue
+            return {"items": items, "revision": self._lettering_revision(code, file, dialogue, layouts),
+                    "code": code, "label": shot["label"], "title": shot["title"],
+                    "fonts": lettering.font_options() if image else []}
+
+    def dialogue_overview(self):
+        with self.lock:
+            entries = self._read_lettering()
+            return {"shots": {
+                code: {
+                    "items": entry["dialogue"],
+                    "laid_out": [
+                        file for file, layout in entry["images"].items()
+                        if all(item["id"] in layout for item in entry["dialogue"])
+                    ],
+                }
+                for code, entry in entries.items()
+            }}
+
+    def save_lettering(self, items, revision, *, file=None, code=None):
+        items = lettering.validate(items) if file is not None else lettering.validate_dialogue(items)
+        dialogue = [{"id": item["id"], "text": item["text"]} for item in items]
+        with self.lock:
+            shot, _ = self._lettering_scope(file, code)
+            code = shot["code"]
+            entries = self._read_lettering()
+            entry = entries.get(code, {"dialogue": [], "images": {}})
+            images = entry["images"]
+            layouts = images.get(file, {})
+            current = self._lettering_revision(code, file, entry["dialogue"], layouts)
+            if revision != current:
+                raise LetteringChanged("镜头对白、图片排版或归属已变化，请重新打开编辑器")
+            active_ids = {item["id"] for item in dialogue}
+            images = {
+                name: {key: value for key, value in saved.items() if key in active_ids}
+                for name, saved in images.items()
+            }
+            if file is not None:
+                images[file] = {
+                    item["id"]: {key: value for key, value in item.items() if key not in ("id", "text")}
+                    for item in items
+                }
+            data, raw = self._read_story()
+            _, record = structure.find_shot(data, code)
+            record["dialogue"] = dialogue
+            for candidate in record["candidates"]:
+                candidate["layout"] = images.get(Path(candidate["src"]).name, {})
+            self._commit_structure(data, raw)
+            return {"items": items, "revision": self._lettering_revision(
+                code, file, dialogue, images.get(file, {}))}
+
+    def preview_lettering(self, file, items, full_size=False):
+        src = self._lettering_image(file)
+        image, overflow = lettering.render(src, lettering.validate(items, allow_empty_text=True))
+        width, height = image.size
+        if not full_size:
+            image.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+        buffer = io.BytesIO()
+        image.save(buffer, "PNG", compress_level=2)
+        return {"png": base64.b64encode(buffer.getvalue()).decode("ascii"),
+                "width": width, "height": height, "overflow": overflow}
+
+    def export_check(self, include_lettering):
+        with self.lock:
+            shots = self.get()["shots"]
+            entries = self._read_lettering() if include_lettering else {}
+        issues = []
+        picked = lettered = 0
+        available_fonts = lettering.fonts() if include_lettering else {}
+        for shot in shots:
+            file = shot["picked"]
+            target = {"code": shot["code"], "label": shot["label"], "title": shot["title"], "file": file}
+            if not file:
+                issues.append({**target, "kind": "unpicked", "message": "未选定稿", "blocking": False})
+                continue
+            picked += 1
+            src = self.images_dir / file
+            if not src.is_file():
+                issues.append({**target, "kind": "missing_image", "message": "定稿文件缺失", "blocking": True})
+                continue
+            entry = entries.get(shot["code"], {})
+            dialogue = entry.get("dialogue", [])
+            if not dialogue:
+                continue
+            lettered += 1
+            layouts = entry.get("images", {}).get(file, {})
+            img = next(i for i in shot["images"] if i["file"] == file)
+            items = lettering.combine(dialogue, layouts, img)
+            try:
+                items = lettering.validate(items)
+                measurable = [item for item in items if item["fontId"] in available_fonts]
+                _, overflow = lettering.render(src, measurable, measure_only=True)
+            except (ValueError, OSError) as e:
+                issues.append({**target, "kind": "render_error", "message": str(e), "blocking": True})
+                continue
+            for index, item in enumerate(items, 1):
+                item_target = {**target, "itemId": item["id"]}
+                if item["fontId"] not in available_fonts:
+                    issues.append({**item_target, "kind": "missing_font", "blocking": True,
+                                   "message": f"第 {index} 段缺少字体（{item['fontId']}）"})
+                elif item["id"] in overflow:
+                    issues.append({**item_target, "kind": "overflow", "blocking": True,
+                                   "message": f"第 {index} 段对白超出文字区"})
+                elif item["id"] not in layouts:
+                    issues.append({**item_target, "kind": "default_layout", "blocking": False,
+                                   "message": f"第 {index} 段使用初始排版"})
+        return {"picked": picked, "lettered": lettered, "issues": issues}
+
+    def export(self, include_lettering=False) -> dict:
+        if type(include_lettering) is not bool:
+            raise ValueError("include_lettering 必须为布尔值")
         with self.lock:
             picks = [(shot, shot["picked"]) for shot in self.get()["shots"] if shot["picked"]]
             if not picks:
@@ -1079,6 +935,7 @@ class Store:
             final_dir.mkdir(parents=True, exist_ok=True)
             previous_names = {item["copied_to"] for item in self.export_info()["manifest"]
                               if "copied_to" in item}
+            entries = self._read_lettering() if include_lettering else {}
 
             with tempfile.TemporaryDirectory(dir=final_dir) as temp_dir:
                 staging = Path(temp_dir)
@@ -1086,8 +943,23 @@ class Store:
                 for shot, file in picks:
                     src = self.images_dir / file
                     dst = staging / f"{shot['code']}__{file}"
-                    shutil.copy2(src, dst)
-                    img = next((i for i in shot["images"] if i["file"] == file), {})
+                    img = next(i for i in shot["images"] if i["file"] == file)
+                    entry = entries.get(shot["code"], {})
+                    items = lettering.combine(entry.get("dialogue", []),
+                                              entry.get("images", {}).get(file, {}), img)
+                    if items:
+                        try:
+                            image, overflow = lettering.render(src, lettering.validate(items))
+                            if overflow:
+                                positions = [str(i) for i, item in enumerate(items, 1)
+                                             if item["id"] in overflow]
+                                raise ValueError(f"第 {'、'.join(positions)} 段对白超出文字区")
+                        except ValueError as e:
+                            raise ValueError(f"{file}：{e}") from e
+                        dst = staging / f"{shot['code']}__{src.stem}__lettered.png"
+                        image.save(dst, "PNG")
+                    else:
+                        shutil.copy2(src, dst)
                     manifest.append(
                         {
                             "story": self.id,
@@ -1101,10 +973,11 @@ class Store:
                             "label": shot["label"],
                             "seed": img.get("seed"),
                             "source": img.get("source", "未知"),
-                            "width": img.get("w"),
-                            "height": img.get("h"),
+                            "width": image.width if items else img.get("w"),
+                            "height": image.height if items else img.get("h"),
                             "prompt": shot["prompt"],
                             "embedded_prompt": img.get("embedded", ""),
+                            **({"lettered": True} if items else {}),
                         }
                     )
                 lines = [
@@ -1132,6 +1005,7 @@ class Store:
             return {
                 "dir": str(final_dir),
                 "count": len(manifest),
+                "lettered_count": sum(bool(item.get("lettered")) for item in manifest),
                 "manifest": str(final_dir / "manifest.json"),
             }
 
@@ -2031,10 +1905,7 @@ class Library:
                     with store.lock:
                         name = self._save_generated(store, job["code"], run_seed, data, image.get("filename"))
                         if any(shot["code"] == job["code"] for shot in store.get()["shots"]):
-                            store.saved["auto_assignments"][name] = job["code"]
-                        else:
-                            store.saved["assignments"][name] = None
-                        store.save()
+                            store._set_images([name], job["code"], "auto")
                     with self.jobs_lock:
                         job["files"].append(name)
 
@@ -2042,7 +1913,7 @@ class Library:
             shot_now = next((s for s in payload["shots"] if s["code"] == job["code"]), None)
             matched = {i["file"] for i in (shot_now or {}).get("images") or []}
             if job["files"] and not (set(job["files"]) & matched):
-                job["warning"] = "图片已保存，但没能按提示词自动匹配到镜头；请检查模板是否把提示词写进了输出 PNG"
+                job["warning"] = "图片已保存，目标镜头已删除或图片已被移出，可在未分配列表中查看"
             set_status("done")
         except ComfyError as e:
             job["error"] = str(e)
@@ -2104,7 +1975,6 @@ class Library:
         meta.setdefault("created_at", time.strftime("%Y-%m-%d"))
         meta.setdefault("updated_at", meta["created_at"])
         meta.setdefault("images", "images")
-        meta.setdefault("anchors_file", "prompt-anchors.md")
         meta.setdefault("exports", "exports")
         meta.setdefault("cover", "")
         meta.setdefault("defaults", {"form": "Caption", "size": "1536×1024"})
@@ -2126,22 +1996,19 @@ class Library:
         meta = _load_json(d / "story.json", {}) or {}
         story_path = d / "structure.json"
         images_dir = d / (meta.get("images") or "images")
-        picks = _load_json(d / ".state" / "picks.json", {}) or {}
+        picked = anchors = 0
         shots = 0
         try:
-            shots = sum(len(act["shots"]) for act in structure.load(story_path)["acts"])
+            data = structure.load(story_path)
+            entries = structure.shots(data)
+            shots = len(entries)
+            picked = sum(bool(s["selected"]) for s in entries)
+            anchors = len(data["anchors"])
         except Exception:
             pass
         images = 0
         try:
             images = sum(1 for p in images_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
-        except Exception:
-            pass
-        picked = len(picks.get("picks") or {}) if isinstance(picks, dict) else 0
-        anchors = 0
-        try:
-            anchors_path = d / (meta.get("anchors_file") or "prompt-anchors.md")
-            anchors = len(ANCHOR_RE.findall(anchors_path.read_text(encoding="utf-8")))
         except Exception:
             pass
         return {"shots": shots, "images": images, "picked": picked, "anchors": anchors}
@@ -2193,15 +2060,8 @@ class Library:
             (d / "images").mkdir(parents=True, exist_ok=False)
             (d / ".state" / "backups").mkdir(parents=True, exist_ok=True)
 
-            _write_json(d / "structure.json", {"version": 1, "overview": "", "acts": []})
-            for name in ("prompt-anchors.md",):
-                tpl = self.templates_dir / "story" / name
-                if tpl.is_file():
-                    text = tpl.read_text(encoding="utf-8").replace("{{TITLE}}", title)
-                else:
-                    text = f"# {title}\n"
-                (d / name).write_text(text, encoding="utf-8", newline="")
-
+            story_files.write(d / "structure.json", story_files.new_story())
+            (d / "anchors").mkdir()
             meta = {
                 "version": 1,
                 "id": sid,
@@ -2209,7 +2069,6 @@ class Library:
                 "created_at": time.strftime("%Y-%m-%d"),
                 "updated_at": _now(),
                 "images": "images",
-                "anchors_file": "prompt-anchors.md",
                 "exports": "exports",
                 "cover": "",
                 "defaults": {"form": "Caption", "size": "1536×1024"},
@@ -2258,20 +2117,19 @@ class Library:
 
         data = structure.load(source_store.story_path)
         story_text = data["overview"]
-        raw_anchors = source_store.anchors_path.read_bytes() if source_store.anchors_path.is_file() else b""
-        anchors_text_raw = raw_anchors.decode("utf-8")
-        anchors_crlf = "\r\n" in anchors_text_raw
-        anchors_text = anchors_text_raw.replace("\r\n", "\n").replace("\r", "\n")
+        sections = anchor_sections(source_store.dir, data)
         shots = structure.shots(data)
         if not shots:
             raise ValueError("源故事没有镜头")
         style_values = [shot["style"] for shot in shots if shot["style"]]
-        anchor_num, old_anchor_title = find_style_anchor(
-            anchors_text, style_values, style.get("anchor_num")
-        )
-        prefixes = collect_style_prefixes(
-            shots, anchors_text, style.get("old_prefixes"), anchor_num
-        )
+        requested = style.get("anchor_num")
+        anchor = next((a for a in sections if a["num"] == requested), None) if requested is not None else next(
+            (a for a in sections if re.search(r"画风|style", a["title"], re.I)), None)
+        if requested is not None and anchor is None:
+            raise ValueError("画风锚点不存在")
+        anchor_num = anchor["num"] if anchor else data["next_anchor"]
+        old_anchor_title = anchor["title"] if anchor else None
+        prefixes = collect_style_prefixes(shots, anchor["body"] if anchor else "", style.get("old_prefixes"))
         if not prefixes:
             raise ValueError("没能检测到旧画风前缀；请在 style.old_prefixes 里显式提供")
         prefix_texts = [item["text"] for item in prefixes]
@@ -2298,10 +2156,14 @@ class Library:
         if not global_row.endswith("|"):
             global_row += " |"
 
-        new_anchors, anchor_info = replace_or_create_style_anchor(
-            anchors_text, anchor_num, anchor_title, anchor_body
-        )
-        anchor_num = anchor_info["num"]
+        anchor_info = {"num": anchor_num, "action": "replace" if anchor else "create"}
+        if not anchor:
+            anchor = {"num": anchor_num, "src": f"anchors/{uuid.uuid4().hex}.md"}
+            data["anchors"].append(anchor.copy())
+            data["next_anchor"] += 1
+            sections.append(anchor)
+        anchor.update(title=anchor_title, body=anchor_body)
+        new_anchors = "\n".join(a["body"] for a in sections)
         if not style.get("shot_ref"):
             shot_ref = f"§{anchor_num} {name}"
         if not style.get("global_row"):
@@ -2309,7 +2171,7 @@ class Library:
         new_story, row_stats = replace_global_style_row(story_text, global_row)
         new_story, story_h1 = replace_h1_title(new_story, title, " · 故事提示词台账")
         data["overview"] = new_story
-        new_anchors, anchors_h1 = replace_h1_title(new_anchors, title, " · 提示词锚点")
+        data["anchor_preamble"], anchors_h1 = replace_h1_title(data["anchor_preamble"], title, " · 提示词锚点")
 
         entries = [shot for act in data["acts"] for shot in act["shots"]]
         prompt_stats = replace_story_prompts(entries, prefix_texts, new_prefix)
@@ -2317,11 +2179,15 @@ class Library:
         field_stats = {"existing": len(entries) - len(missing), "inserted": len(missing), "missing": missing}
         for shot in entries:
             shot["style"] = shot_ref
+            if anchor["src"] not in shot["anchor_links"]:
+                shot["anchor_links"].append(anchor["src"])
+            shot.update(candidates=[], selected=None)
+        data["unassigned"] = []
         new_shots = structure.shots(data)
         new_content = new_story + "\n".join(shot["raw_prompt"] for shot in entries)
         old_in_story = sum(new_content.count(p) for p in prefix_texts)
         old_in_anchors = sum(new_anchors.count(p) for p in prefix_texts)
-        other_anchors = other_style_anchors(anchors_text, anchor_info["num"])
+        other_anchors = [a for a in sections if a["num"] != anchor_num and re.search(r"画风|style|强化|Layout 写法", a["title"], re.I)]
         strong_terms = {
             term: new_content.lower().count(term.lower()) + new_anchors.lower().count(term.lower())
             for term in STYLE_COUPLING_TERMS
@@ -2404,8 +2270,9 @@ class Library:
             created = True
             (d / "images").mkdir()
             (d / ".state" / "backups").mkdir(parents=True)
-            _write_json(d / "structure.json", data)
-            _write_text_bytes(d / "prompt-anchors.md", new_anchors, anchors_crlf)
+            for entry in sections:
+                story_files.atomic(story_files.inside(d, entry["src"]), anchor_document(entry["title"], entry["body"]))
+            story_files.write(d / "structure.json", data)
             meta = {
                 "version": 1,
                 "id": new_sid,
@@ -2413,7 +2280,6 @@ class Library:
                 "created_at": time.strftime("%Y-%m-%d"),
                 "updated_at": _now(),
                 "images": "images",
-                "anchors_file": "prompt-anchors.md",
                 "exports": "exports",
                 "cover": "",
                 "defaults": source_store.meta.get("defaults")
@@ -2578,7 +2444,7 @@ class Handler(BaseHTTPRequestHandler):
         return urllib.parse.unquote(m.group(1)), (m.group(2) or "")
 
     def _serve_web(self, path: str) -> bool:
-        if path not in ("/", "/index.html", "/app.js", "/style.css"):
+        if path not in ("/", "/index.html", "/app.js", "/lettering.js", "/style.css"):
             return False
         name = "index.html" if path == "/" else path.lstrip("/")
         f = WEB_DIR / name
@@ -2648,6 +2514,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"job": job})
             if sub == "/export":
                 return self._json(store.export_info())
+            if sub == "/export-check":
+                return self._json(store.export_check(qs.get("lettering", ["0"])[0] == "1"))
+            if sub == "/lettering":
+                return self._json(store.get_lettering(qs.get("file", [None])[0],
+                                                     qs.get("code", [None])[0]))
+            if sub == "/dialogue-overview":
+                return self._json(store.dialogue_overview())
+            if sub.startswith("/export-image/"):
+                name = sub.removeprefix("/export-image/")
+                item = next((item for item in store.export_info()["manifest"]
+                             if item.get("copied_to") == name), None)
+                src = store.export_dir / name
+                if not item or not src.is_file():
+                    return self._json({"error": "导出图片不存在"}, 404)
+                ctype = {".png": "image/png", ".webp": "image/webp"}.get(
+                    src.suffix.lower(), "image/jpeg")
+                return self._send(200, src.read_bytes(), ctype, "no-cache")
             if sub == "/anchors":
                 return self._json(store.anchors.load())
             if sub.startswith("/thumb/"):
@@ -2731,6 +2614,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(store.change_structure(sub[1:], body))
             if sub == "/rescan":
                 return self._json(store.scan())
+            if sub == "/lettering":
+                return self._json(store.save_lettering(body["items"], body["revision"],
+                                                      file=body.get("file"), code=body.get("code")))
+            if sub == "/lettering/preview":
+                return self._json(store.preview_lettering(body["file"], body["items"],
+                                                         body.get("full_size") is True))
             if sub == "/generate":
                 job = library.generate(
                     sid, body.get("code") or "",
@@ -2747,7 +2636,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return self._json(result, 202 if result["jobs"] else 400)
             if sub == "/export":
-                return self._json(store.export())
+                return self._json(store.export(body.get("include_lettering", False)))
             if sub == "/reveal":
                 target = store.export_dir
                 target.mkdir(parents=True, exist_ok=True)
@@ -2759,7 +2648,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "not found"}, 404)
         except KeyError as e:
             return self._json({"error": f"missing field: {e}"}, 400)
-        except (StoryChanged, AnchorsChanged) as e:
+        except (StoryChanged, AnchorsChanged, LetteringChanged) as e:
             return self._json({"error": str(e)}, 409)
         except ComfyError as e:
             return self._json({"error": str(e)}, 502)

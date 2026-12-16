@@ -32,6 +32,7 @@
         <span class="comfy-switch-label">工作流</span>
         <select id="comfy-profile" class="select comfy-profile" aria-label="ComfyUI 工作流"></select>
       </div>
+      <button class="btn ghost" id="jobs-button" data-act="jobs-open" aria-haspopup="dialog">生成队列</button>
       <button class="btn ghost" data-act="rescan">重新扫描</button>
       <button class="btn ghost" data-act="reveal">定稿目录</button>
       <button class="btn primary" data-act="export">导出定稿</button>
@@ -46,12 +47,18 @@
         <div class="search-wrap">
           <input id="search" type="search" placeholder="搜索镜头编号 / 标题…" autocomplete="off">
         </div>
-        <label class="check">
-          <input id="only-unpicked" type="checkbox">
-          只看未定稿
+        <label class="shot-progress">镜头进度
+          <select class="select" id="shot-progress">
+            <option value="all">全部</option>
+            <option value="unpicked">未定稿</option>
+            <option value="review">有候选图待选</option>
+            <option value="layout">定稿待确认排版</option>
+            <option value="picked">已定稿</option>
+          </select>
         </label>
         <div class="side-actions">
-          <button class="btn tiny ghost" data-act="select-all-shots">全选</button>
+          <button class="btn tiny ghost" data-act="select-visible-shots">选择当前结果</button>
+          <button class="btn tiny ghost" data-act="select-all-shots">选择全故事</button>
           <span id="batch-count" class="batch-count"></span>
         </div>
         <div id="batch-bar" class="batch-bar" hidden>
@@ -76,6 +83,7 @@
     <main class="main">
       <div class="tabs">
         <button class="tab active" data-act="tab" data-tab="shots">按镜头</button>
+        <button class="tab" data-act="tab" data-tab="dialogue">对白</button>
         <button class="tab" data-act="tab" data-tab="tray">未匹配 <span id="tray-count" class="pill">0</span></button>
         <button class="tab" data-act="tab" data-tab="anchors">锚点 <span id="anchor-count" class="pill">0</span></button>
         <button class="tab" data-act="tab" data-tab="export">导出</button>
@@ -88,12 +96,33 @@
   </div>
 
   <div id="size-pop" class="size-pop" hidden></div>
-  <div id="lightbox" class="lightbox" hidden></div>
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="图片预览" hidden></div>
+  <dialog id="lettering-editor" class="lettering-editor" aria-labelledby="lettering-title"></dialog>
+  <dialog id="job-queue" class="job-queue" aria-labelledby="job-queue-title">
+    <header class="lettering-head">
+      <div><h2 id="job-queue-title">生成队列</h2><div class="job-queue-story"></div></div>
+      <button type="button" class="btn ghost" data-act="jobs-close">关闭</button>
+    </header>
+    <div class="job-queue-toolbar">
+      <label>任务状态
+        <select id="jobs-filter" class="select">
+          <option value="all">全部</option>
+          <option value="active">进行中</option>
+          <option value="error">失败</option>
+          <option value="done">已完成</option>
+        </select>
+      </label>
+      <button type="button" class="btn tiny ghost" data-act="jobs-refresh">刷新</button>
+      <span class="job-queue-status" role="status"></span>
+    </div>
+    <div class="job-queue-list"></div>
+  </dialog>
   <div id="manager" class="dialog manager" hidden></div>
   <div id="copy-story" class="dialog copy-story" hidden></div>
   <div id="dialog" class="dialog" hidden></div>
   <div id="toast" class="toast" hidden></div>
 
+  <script src="/lettering.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

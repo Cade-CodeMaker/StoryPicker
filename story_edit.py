@@ -7,7 +7,7 @@
 服务没开时会自动拉起（--no-open，不会弹浏览器）。
 
 故事用于 --story <id> 指定；省略时用 library.json 里的 default_story。
-每个故事都有自己的 structure.json、prompt-anchors.md、images/、exports/。
+每个故事都有自己的 structure.json、shots/、anchors/、images/、exports/。
 
 Python API:
     import sys; sys.path.insert(0, r"D:\\coding\\aigc-lab\\story_picker")
@@ -411,6 +411,7 @@ def _panel_view(s: dict, with_prompt: bool = True, with_detail: bool = False) ->
         "picked": s.get("picked"),
     }
     if with_detail:
+        out["anchor_links"] = s["anchor_links"]
         out["story"] = s.get("story", "")
         out["notes"] = s.get("notes", "")
     if with_prompt:
@@ -522,9 +523,9 @@ def pick(code: str, file: str, story: str | None = None) -> dict:
     return {"stats": res.get("stats", {})}
 
 
-def export(story: str | None = None) -> dict:
+def export(story: str | None = None, *, include_lettering: bool = False) -> dict:
     """导出全部定稿到 stories/<id>/exports/final。"""
-    return _call("/export", {}, story)
+    return _call("/export", {"include_lettering": include_lettering}, story)
 
 
 # --------------------------------------------------------------------------- #
@@ -781,6 +782,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("export", help="导出定稿")
     _add_story(sp)
+    sp.add_argument("--include-lettering", action="store_true", help="渲染已保存的对白")
 
     sp = sub.add_parser("anchors", help="列出锚点")
     _add_story(sp)
@@ -864,6 +866,8 @@ def main(argv: list[str] | None = None) -> int:
                     if hasattr(args, key)}
             if args.cmd == "update-shot":
                 body["panel"] = json.loads(Path(args.panel_file).read_text(encoding="utf-8"))
+                if "anchor_links" in body["panel"]:
+                    body["anchor_links"] = body["panel"].pop("anchor_links")
             _emit({"ok": True, **change_structure(args.cmd, body, story)})
         elif args.cmd == "list":
             panels = list_panels(story, act=args.act, search=args.search, with_prompt=args.prompts)
@@ -908,7 +912,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "assign":
             _emit({"ok": True, **assign(args.files, args.code, story)})
         elif args.cmd == "export":
-            _emit({"ok": True, **export(story)})
+            _emit({"ok": True, **export(story, include_lettering=args.include_lettering)})
         elif args.cmd == "anchors":
             data = list_anchors(story)
             sections = data.get("sections") or []

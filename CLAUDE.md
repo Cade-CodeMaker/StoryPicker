@@ -2,14 +2,14 @@
 
 多故事分镜选图工作台。`server.py` 是唯一的写文件入口，`web/` 是纯本地 SPA，`story_edit.py` 是 agent/CLI 客户端。
 
-> 内容创作请先读根目录的 [SKILL.md](SKILL.md)，操作细节见 [OPERATE.md](OPERATE.md)。本文件记录平台开发约定。
+> 内容创作请先加载唯一标准技能 [story-agent](.agents/skills/story-agent/SKILL.md)，操作细节见 [OPERATE.md](OPERATE.md)。本文件记录平台开发约定。
 
 ## 硬约束
 
 1. 故事和通用知识分别保存在本项目的 `stories/` 和 `knowledge/`。
 2. 故事级 API 使用 `/api/stories/<id>`，网页 hash 路由使用 `#/<story-id>/<tab>`。
-3. `structure.json` 和 `prompt-anchors.md` 保存故事内容，`.state/picks.json` 保存选图和手工归图。任何写入都必须经过 `server.py`，不要在客户端另写 md 解析逻辑。
-4. 匹配是**严格包含**：图内 ComfyUI 提示词必须完整包含台账提示词，没有模糊兜底。
+3. `structure.json` 链接 `shots/` 镜头文件与 `anchors/` 锚点。镜头保存选图、对白、排版和显式引用。任何写入都必须经过 `server.py`，不要在客户端另写 md 解析逻辑。
+4. 生成时写入所属镜头的图片链接，外部图片在未分配列表中手动归入。
 5. 锚点编号独立维护。幕和镜头使用稳定 ID，显示顺序由 structure.json 的列表决定。
 
 ## 常用命令
@@ -37,25 +37,23 @@ server.py      Library（故事级）→ Store（单故事）；HTTP + 写回 + 
 story_edit.py  服务发现 / 自动拉起 / Python API / CLI
 comfy/         各工作流 profile 的 API workflow 模板（comfy-init 生成）
 web/           index.html + app.js + style.css，无构建
-stories/<id>/  story.json + structure.json + prompt-anchors.md + images/ + exports/final/ + .state/
+stories/<id>/  story.json + structure.json + shots/ + anchors/ + images/ + exports/final/ + .state/
 templates/story/  新故事骨架（{{TITLE}} 占位）
 knowledge/     通用知识，只读展示
 ```
 
 ## 写文件时的关键点
 
-- 写 `structure.json` / `prompt-anchors.md` 前先比对上次扫描的 hash，变了抛 `StoryChanged` / `AnchorsChanged` → HTTP 409；客户端自动 rescan 后重试。
-- 每次写入前备份到 `.state/backups/`，保留最近 20 份。
-- 保留原文件 LF/CRLF 风格。
-- 编辑提示词只替换该镜头代码块；编辑锚点只替换该章节。文件其余部分不动。
-- 锚点章节 body 不包含其后的 `---` 分隔符；新增/删除时自己维护分隔符。
-- 新建故事生成空的 `structure.json`，从 `templates/story/prompt-anchors.md` 初始化锚点并替换 `{{TITLE}}`，并创建 `images/`。缓存和导出目录首次使用时创建。
+- 写入前检查故事文件或锚点的版本，外部改动返回 HTTP 409。
+- 镜头编辑先写入新的镜头文件，再原子替换清单。旧清单备份到 `.state/backups/`。
+- 锚点是独立 Markdown 文件，首行为标题。所有文件链接相对于故事根目录。
+- 镜头的 `anchor_links` 保存锚点条目返回的 `src`。引用统计和删除检查读取这个数组。在角色、备注或提示词字段写入 `§N` 不会建立关联。CLI 读写示例见 [操作手册 §3.3](OPERATE.md#33-锚点文件)。
 - 生图图片由 `server.py` 从 ComfyUI `/view` 下载后写入 `images/`，再走正常 `scan()`；不要在其他地方下载/落盘。
 - `comfy/*.json` 是派生配置，用 `comfy-init --profile <id>` 从一张内嵌 workflow 的旧图重新提取；不要手改节点编号。
 - 多工作流登记在 `library.json.comfy.profiles`，`default_profile` 是未指定 profile 时的默认；各 profile 节点编号可以不同。`comfy_info()` 返回每个 profile 的可用性。
 - 批量生图一次 scan、一次 ComfyUI health check；每个镜头建一个独立 job 并共享 `batch_id`，允许同一镜头同时有多个任务。批量不接收逐镜头尺寸覆盖。
 - ComfyUI 客户端用 `http.client`，不要换回 `urllib`：Python 3.10 的 urllib 固定发 `Connection: close`，当前 18188 端口映射会直接断连。
-- 复制故事只复制 `structure.json`、`prompt-anchors.md`，不复制 `images/`、`exports/`、`.state/`；新 `story.json` 写入 `style` 元数据。
+- 复制故事保留镜头、对白和锚点链接，清空候选图、排版及定稿选择。
 - 画风替换依赖“画风是每张提示词第一句 + Layout 中性”的约定；旧前缀从所有提示词自动检测，不依赖锚点文本。`comic-style-lab` 这类 Layout 强耦合故事只做机械替换并返回 warnings，不要自动改写 Layout 结构。
 
 ## 前端约定
