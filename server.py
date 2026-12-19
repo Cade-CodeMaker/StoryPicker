@@ -46,6 +46,7 @@ except ImportError:  # pragma: no cover
     sys.exit("缺少 Pillow，请先运行: pip install pillow")
 
 import lettering
+import comic
 
 BASE = Path(__file__).resolve().parent
 WEB_DIR = BASE / "web"
@@ -166,6 +167,46 @@ def workflow_source(workflow, templates: dict) -> str:
         if all(same_node(nid) for nid in expected):
             matches.append(label)
     return matches[0] if len(matches) == 1 else "未知"
+
+
+def generation_details(workflow: dict | None) -> dict:
+    """Expose selected PNG inputs only. Keep matching independent of display text."""
+    nodes = {key: node["inputs"] for key, node in (workflow or {}).items()
+             if isinstance(node, dict) and isinstance(node.get("inputs"), dict)}
+    labels = {
+        "ckpt_name": "模型", "unet_name": "UNet", "lora_name": "LoRA",
+        "strength_model": "模型强度", "strength_clip": "CLIP 强度",
+        "clip_name": "CLIP", "vae_name": "VAE", "steps": "步数", "cfg": "CFG",
+        "sampler_name": "采样器", "scheduler": "调度器", "denoise": "降噪强度",
+        "shift": "偏移", "batch_size": "批量",
+    }
+    params, prompts = [], []
+    # Trace conditioning links through encoders and text join nodes.
+    for key, label in (("positive", "正向"), ("negative", "负向")):
+        pending = [inputs[key] for inputs in nodes.values() if key in inputs]
+        seen = set()
+        while pending:
+            link = pending.pop()
+            if not (isinstance(link, list) and len(link) == 2 and isinstance(link[0], str)):
+                continue
+            nid = link[0]
+            if nid in seen:
+                continue
+            seen.add(nid)
+            for field, value in nodes.get(nid, {}).items():
+                if isinstance(value, list):
+                    pending.append(value)
+                elif field in ("text", "prompt", "text_g", "text_l") and isinstance(value, str) and value.strip():
+                    prompts.append({"label": f"{label}提示词 · #{nid}", "text": value})
+    for nid, inputs in nodes.items():
+        for field, value in inputs.items():
+            if field in labels and isinstance(value, (str, int, float)):
+                params.append([labels[field], value])
+            if field in ("prompt", "text", "positive", "negative", "negative_prompt", "positive_prompt") and isinstance(value, str) and value.strip():
+                if not any(p["text"] == value for p in prompts):
+                    label = "负向提示词" if field.startswith("negative") else "图内提示词"
+                    prompts.append({"label": f"{label} · #{nid}", "text": value})
+    return {"params": params, "prompts": prompts}
 
 
 def read_png_meta(path: Path) -> dict:
@@ -539,7 +580,8 @@ class Store:
                     "file": p.name,
                     "w": meta["size"][0],
                     "h": meta["size"][1],
-                    "seed": meta["seed"],
+                    "seed": str(meta["seed"]) if meta["seed"] is not None and abs(meta["seed"]) >= 2**53 else meta["seed"],
+                    "generation": generation_details(meta.get("workflow")),
                     "source": workflow_source(meta.get("workflow"), templates),
                     "mtime": meta["mtime"],
                     "embedded": chosen["prompt"],
@@ -1041,6 +1083,28 @@ class ComfyError(Exception):
     """ComfyUI 不可用、模板不对，或执行失败。"""
 
 
+class ComfyTransient(ComfyError):
+    """A read can be retried. A submission may already have been accepted."""
+
+
+class QueueSnapshot:
+    """Share one short-lived queue response (including failures) per endpoint."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.until = 0
+        self.value = None
+
+    def read(self, client):
+        with self.lock:
+            if time.monotonic() >= self.until:
+                try:
+                    self.value = client.queue()
+                except ComfyError:
+                    self.value = None  # history is authoritative
+                self.until = time.monotonic() + 2
+            return self.value
+
+
 def parse_size(text: str) -> tuple[int, int] | None:
     m = re.search(r"(\d+)\s*[×xX*]\s*(\d+)", text or "")
     return (int(m.group(1)), int(m.group(2))) if m else None
@@ -1100,7 +1164,7 @@ class ComfyClient:
     部分端口映射/反代遇到这个头会直接断连；http.client 不主动加，行为稳定。
     """
 
-    def __init__(self, base: str, timeout: float = 30):
+    def __init__(self, base: str, timeout: float = 60):
         self.base = (base or COMFY_DEFAULT_URL).rstrip("/")
         split = urllib.parse.urlsplit(self.base)
         if split.scheme not in ("http", "https") or not split.hostname:
@@ -1120,6 +1184,10 @@ class ComfyClient:
             headers["Content-Type"] = "application/json; charset=utf-8"
         cls = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
         conn = cls(self.host, self.port, timeout=timeout or self.timeout)
+        route = path.split("?")[0].split("/")[1]
+        stage = {"system_stats": "检测连接", "prompt": "提交任务", "queue": "查询队列",
+                 "history": "查询生成结果", "view": "下载图片"}.get(route, route)
+        conn.stage = f"ComfyUI {stage}（/{route}，{conn.timeout:g} 秒）"
         try:
             conn.request(
                 "POST" if body is not None else "GET",
@@ -1128,17 +1196,17 @@ class ComfyClient:
             return conn, conn.getresponse()
         except TimeoutError as e:
             conn.close()
-            raise ComfyError(f"ComfyUI 超时（{self.base}）") from e
+            raise ComfyTransient(f"{conn.stage}超时 · {self.base}") from e
         except (OSError, http.client.HTTPException) as e:
             conn.close()
-            raise ComfyError(f"连不上 ComfyUI（{self.base}）：{e}") from e
+            raise ComfyTransient(f"{conn.stage}连接异常 · {self.base}：{e}") from e
 
     def _read(self, conn, resp, what: str = "ComfyUI") -> bytes:
         try:
             raw = resp.read()
             status = resp.status
         except (TimeoutError, OSError, http.client.HTTPException) as e:
-            raise ComfyError(f"{what} 读取响应失败：{e}") from e
+            raise ComfyTransient(f"{getattr(conn, 'stage', what)} 读取响应失败：{e}") from e
         finally:
             conn.close()
         if status >= 400:
@@ -1147,7 +1215,8 @@ class ComfyClient:
                 detail = _comfy_error_text(json.loads(raw))
             except Exception:
                 detail = raw.decode("utf-8", "replace")[:400]
-            raise ComfyError(detail or f"HTTP {status}")
+            error = ComfyTransient if status in (408, 429) or status >= 500 else ComfyError
+            raise error(f"{getattr(conn, 'stage', what)} HTTP {status} {detail}")
         return raw
 
     def request(self, path: str, payload=None, timeout: float | None = None) -> dict:
@@ -1156,9 +1225,12 @@ class ComfyClient:
         if not raw:
             return {}
         try:
-            return json.loads(raw)
-        except Exception as e:
-            raise ComfyError(f"ComfyUI 返回值不是 JSON：{raw[:200]!r}") from e
+            data = json.loads(raw)
+        except (ValueError, UnicodeError) as e:
+            raise ComfyTransient(f"{conn.stage} 未收到完整 JSON 响应") from e
+        if not isinstance(data, dict):
+            raise ComfyError(f"{conn.stage} 响应格式不正确")
+        return data
 
     def health(self) -> dict:
         data = self.request("/system_stats", timeout=3)
@@ -1180,7 +1252,7 @@ class ComfyClient:
         return str(pid)
 
     def queue(self) -> tuple[list[str], list[str]]:
-        data = self.request("/queue", timeout=4)
+        data = self.request("/queue", timeout=10)
 
         def ids(items):
             return [
@@ -1191,7 +1263,7 @@ class ComfyClient:
         return ids(data.get("queue_running")), ids(data.get("queue_pending"))
 
     def history(self, prompt_id: str) -> dict:
-        data = self.request(f"/history/{urllib.parse.quote(prompt_id)}", timeout=6)
+        data = self.request(f"/history/{urllib.parse.quote(prompt_id, safe='')}", timeout=20)
         entry = data.get(prompt_id)
         return entry if isinstance(entry, dict) else {}
 
@@ -1201,7 +1273,7 @@ class ComfyClient:
             "subfolder": image.get("subfolder") or "",
             "type": image.get("type") or "output",
         })
-        conn, resp = self._open("/view?" + qs, timeout=90)
+        conn, resp = self._open("/view?" + qs, timeout=120)
         return self._read(conn, resp, "ComfyUI 图片")
 
 
@@ -1410,7 +1482,11 @@ class Library:
         self.stories_dir.mkdir(parents=True, exist_ok=True)
         self.jobs: dict[str, dict] = {}
         self.jobs_lock = threading.Lock()
+        self.queue_snapshots = {}
         self._template_cache = {}
+        for sid in self._story_ids():
+            if ID_RE.fullmatch(sid) and sid not in RESERVED_IDS:
+                self._restore_jobs(sid)
 
     # -- ComfyUI 配置 / 模板 ------------------------------------------------ #
 
@@ -1624,10 +1700,44 @@ class Library:
 
     # -- 生成任务 ----------------------------------------------------------- #
 
+    def _jobs_path(self, sid):
+        return self.story_dir(sid) / ".state" / "generation-jobs.json"
+
+    def _restore_jobs(self, sid):
+        records = _load_json(self._jobs_path(sid), [])
+        if not isinstance(records, list):
+            return
+        for job in records:
+            if not isinstance(job, dict) or job.get("story") != sid:
+                continue
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", str(job.get("code") or "")):
+                continue
+            if not job.get("id") or not isinstance(job.get("prompt_ids"), list):
+                continue
+            if job.get("status") not in ("done", "error"):
+                job.update(status="error", finished_at=time.time(),
+                           error="服务重启，追踪已中断。" + ("可重新获取已提交的结果。" if job["prompt_ids"]
+                                                       else "没有收到任务 ID，请检查 ComfyUI 历史。"))
+            self.jobs[job["id"]] = job
+
+    def _persist_jobs_locked(self, sid):
+        if not (self.story_dir(sid) / "story.json").is_file():
+            return
+        records = [{k: v for k, v in j.items() if k != "prompt"}
+                   for j in self.jobs.values() if j["story"] == sid]
+        try:
+            _write_json(self._jobs_path(sid), records)
+        except OSError as exc:
+            for j in self.jobs.values():
+                if j["story"] == sid:
+                    j["warning"] = f"任务记录未能写入磁盘：{exc}"
+
     def _job_view_locked(self, job: dict) -> dict:
         out = {k: copy.deepcopy(v) for k, v in job.items() if k != "prompt"}
         start = job.get("started_at") or job.get("created_at") or time.time()
         out["elapsed"] = round((job.get("finished_at") or time.time()) - start, 1)
+        out["can_recover"] = (job["status"] == "error" and
+                              len(job["prompt_ids"]) > job.get("completed_runs", 0))
         return out
 
     def _job_view(self, job: dict) -> dict:
@@ -1647,14 +1757,12 @@ class Library:
                 return None
             return self._job_view_locked(job)
 
-    def _prune_jobs_locked(self):
-        if len(self.jobs) <= 200:
+    def _prune_jobs_locked(self, sid):
+        old = [j for j in self.jobs.values() if j["story"] == sid and j["status"] == "done"]
+        if len(old) <= 200:
             return
-        for jid, job in list(self.jobs.items()):
-            if job.get("status") in ("done", "error"):
-                del self.jobs[jid]
-                if len(self.jobs) <= 150:
-                    break
+        for job in sorted(old, key=lambda j: j["created_at"])[:-150]:
+            del self.jobs[job["id"]]
 
     def generate(self, sid: str, code: str, count: int = 1, seed: int | None = None,
                  width: int | None = None, height: int | None = None,
@@ -1702,7 +1810,6 @@ class Library:
                 seed = None
 
         cfg = self.comfy_config()
-        ComfyClient(cfg["url"]).health()  # 快速失败，避免提交一个注定失败的任务
 
         return self._start_generation_job(
             store, shot, cfg, tpl, profile_spec,
@@ -1740,7 +1847,6 @@ class Library:
             except (TypeError, ValueError):
                 base_seed = None
 
-        ComfyClient(cfg["url"]).health()
 
         template_size = None
         if tpl.get("size"):
@@ -1810,6 +1916,9 @@ class Library:
             "batch_index": (batch or {}).get("index"),
             "batch_total": (batch or {}).get("total"),
             "prompt_ids": [],
+            "comfy_url": cfg["url"],
+            "completed_runs": 0,
+            "run_offset": 0,
             "files": [],
             "error": None,
             "warning": None,
@@ -1817,7 +1926,8 @@ class Library:
         }
         with self.jobs_lock:
             self.jobs[job["id"]] = job
-            self._prune_jobs_locked()
+            self._prune_jobs_locked(store.id)
+            self._persist_jobs_locked(store.id)
             view = self._job_view_locked(job)
         threading.Thread(
             target=self._run_job, args=(job, store, shot, cfg, tpl),
@@ -1825,31 +1935,95 @@ class Library:
         ).start()
         return view
 
-    def _wait_for(self, client: ComfyClient, job: dict, prompt_id: str, timeout: float) -> dict:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            entry = client.history(prompt_id)
+    def _reconnecting(self, job, attempt, delay, exc):
+        with self.jobs_lock:
+            job.update(status="reconnecting", retry_attempt=attempt,
+                       warning=f"{exc}，{delay:g} 秒后重试，不会重复提交")
+
+    def _wait_for(self, client: ComfyClient, job: dict, prompt_id: str, timeout: float,
+                  *, recovering=False) -> dict:
+        with self.jobs_lock:
+            snapshot = self.queue_snapshots.setdefault(client.base, QueueSnapshot())
+        deadline = time.monotonic() + timeout
+        failures = missing = 0
+        last_error = None
+        while time.monotonic() < deadline:
+            queue = snapshot.read(client)
+            pending = queue is not None and prompt_id in queue[1]
+            running = queue is not None and prompt_id in queue[0]
+            if pending:
+                # Time in a confirmed queue does not count against the execution budget.
+                deadline = time.monotonic() + timeout
+            try:
+                entry = {} if pending else client.history(prompt_id)
+            except ComfyTransient as exc:
+                failures += 1
+                last_error = exc
+                delay = min((2, 4, 8, 15)[min(failures-1, 3)], deadline-time.monotonic())
+                if delay <= 0:
+                    break
+                self._reconnecting(job, failures, delay, exc)
+                time.sleep(delay)
+                continue
+            failures = 0
+            last_error = None
+            with self.jobs_lock:
+                job.update(status="queued" if pending else "running", retry_attempt=0, warning=None)
             if entry:
                 status = entry.get("status") or {}
                 if status.get("status_str") == "error":
                     raise ComfyError(_execution_error(status) or "ComfyUI 执行失败")
                 return entry
+            if recovering and queue is not None and not (pending or running):
+                missing += 1
+                if missing >= 2:
+                    raise ComfyError("ComfyUI 队列和历史中均未找到原任务，请确认服务地址及历史记录")
+            else:
+                missing = 0
+            time.sleep(max(0, min(5 if pending else 2, deadline-time.monotonic())))
+        detail = f"，最后一次异常：{last_error}" if last_error else ""
+        raise ComfyError(f"等待 ComfyUI 结果超时（{int(timeout)} 秒）{detail}，可重新获取结果")
+
+    def _fetch_with_retry(self, client, job, image):
+        for attempt, delay in enumerate((2, 4, 8, None), 1):
+            with self.jobs_lock:
+                job.update(status="fetching", warning=None)
             try:
-                running, pending = client.queue()
-                with self.jobs_lock:
-                    if prompt_id in running:
-                        job["status"] = "running"
-                    elif prompt_id in pending:
-                        job["status"] = "queued"
-                        deadline = time.time() + timeout
-            except ComfyError:
-                pass
-            time.sleep(0.8)
-        raise ComfyError(f"等待 ComfyUI 超时（{int(timeout)} 秒）")
+                data = client.fetch(image)
+                try:
+                    with Image.open(io.BytesIO(data)) as image_data:
+                        image_data.verify()
+                except (OSError, ValueError, SyntaxError) as exc:
+                    raise ComfyTransient("ComfyUI 图片响应为空或不完整") from exc
+                return data
+            except ComfyTransient as exc:
+                if delay is None:
+                    raise ComfyError(f"图片下载重试 3 次后仍失败：{exc}") from exc
+                self._reconnecting(job, attempt, delay, exc)
+                time.sleep(delay)
+
+    def recover_job(self, sid, job_id):
+        store = self.get(sid)
+        cfg = self.comfy_config()
+        with self.jobs_lock:
+            job = self.jobs.get(job_id)
+            if not job or job["story"] != sid:
+                raise ValueError("生成任务不存在")
+            if not self._job_view_locked(job)["can_recover"]:
+                raise ValueError("任务正在处理、已完成或没有可找回的任务 ID")
+            if job.get("comfy_url") != cfg["url"]:
+                raise ValueError("ComfyUI 地址已变化，请切回原服务后重新获取")
+            job.update(status="running", started_at=time.time(), finished_at=None,
+                       error=None, warning=None, retry_attempt=0)
+            self._persist_jobs_locked(sid)
+            view = self._job_view_locked(job)
+        threading.Thread(target=self._run_job, args=(job, store, None, cfg, None),
+                         name=f"recover-{job_id}", daemon=True).start()
+        return view
 
     def _save_generated(self, store: Store, code: str, seed: int,
                         data: bytes, source_name: str | None) -> str:
-        if not data or len(data) < 100:
+        if not data:
             raise ComfyError("ComfyUI 返回的图片是空的")
         ext = Path(source_name or "").suffix.lower()
         if ext not in IMAGE_EXTS:
@@ -1864,57 +2038,73 @@ class Library:
         os.replace(tmp, path)
         return path.name
 
-    def _run_job(self, job: dict, store: Store, shot: dict, cfg: dict, tpl: dict):
-        def set_status(status: str):
-            with self.jobs_lock:
-                job["status"] = status
-
-        client = ComfyClient(cfg["url"])
+    def _run_job(self, job: dict, store: Store, shot: dict | None, cfg: dict, tpl: dict | None):
+        recovering = tpl is None
         try:
+            client = ComfyClient(cfg["url"])
             with self.jobs_lock:
                 job["started_at"] = time.time()
-            size = tuple(job["size"]) if job.get("size") else None
             timeout = float(cfg.get("timeout") or 900)
-            batchable = bool((tpl.get("size") or {}).get("batch"))
             count = int(job.get("count") or 1)
-            rng = random.SystemRandom()
-            if job.get("seed") is not None:
-                base_seed = int(job["seed"])
+            size = tuple(job["size"]) if job.get("size") else None
+            if recovering:
+                # Runs are submitted sequentially. Only the last accepted run can be unfinished.
+                runs = [(job.get("run_seed", job["seed"]), None)]
             else:
-                base_seed = rng.randrange(1, SEED_MAX)
-            if batchable:
-                runs = [(base_seed, count)]
-            else:
-                runs = [((base_seed + i) % SEED_MAX or 1, 1) for i in range(count)]
-            with self.jobs_lock:
-                job["seed"] = runs[0][0]
+                base_seed = job.get("seed")
+                if base_seed is None:
+                    base_seed = random.SystemRandom().randrange(1, SEED_MAX)
+                if (tpl.get("size") or {}).get("batch"):
+                    runs = [(base_seed, count)]
+                else:
+                    runs = [((base_seed + i) % SEED_MAX or 1, 1) for i in range(count)]
+                with self.jobs_lock:
+                    job["seed"] = runs[0][0]
 
             for run_seed, run_count in runs:
-                set_status("queued")
-                workflow = inject_workflow(tpl, shot["prompt"], size, run_seed, run_count)
-                prompt_id = client.submit(workflow)
-                with self.jobs_lock:
-                    job["prompt_ids"].append(prompt_id)
-                entry = self._wait_for(client, job, prompt_id, timeout)
+                if recovering:
+                    prompt_id = job["prompt_ids"][-1]
+                else:
+                    workflow = inject_workflow(tpl, shot["prompt"], size, run_seed, run_count)
+                    with self.jobs_lock:
+                        job["status"] = "submitting"
+                    try:
+                        prompt_id = client.submit(workflow)
+                    except ComfyTransient as exc:
+                        raise ComfyError(f"{exc}。提交结果不明，未自动重发，请先检查 ComfyUI 队列") from exc
+                    with self.jobs_lock:
+                        job["prompt_ids"].append(prompt_id)
+                        job.update(status="queued", run_seed=run_seed, run_offset=0)
+                        self._persist_jobs_locked(store.id)
+                entry = self._wait_for(client, job, prompt_id, timeout, recovering=recovering)
                 images = _history_images(entry)
                 if not images:
                     raise ComfyError("ComfyUI 执行完成，但没有输出图片（检查模板里是否有 SaveImage）")
-                set_status("fetching")
-                for image in images:
-                    data = client.fetch(image)
+                offset = job.get("run_offset", len(job["files"]) if len(job["prompt_ids"]) == 1 else 0)
+                for image in images[offset:]:
+                    data = self._fetch_with_retry(client, job, image)
                     with store.lock:
                         name = self._save_generated(store, job["code"], run_seed, data, image.get("filename"))
-                        if any(shot["code"] == job["code"] for shot in store.get()["shots"]):
+                        if any(s["code"] == job["code"] for s in store.get()["shots"]):
                             store._set_images([name], job["code"], "auto")
+                    offset += 1
                     with self.jobs_lock:
                         job["files"].append(name)
+                        job["run_offset"] = offset
+                        self._persist_jobs_locked(store.id)
+                with self.jobs_lock:
+                    job["completed_runs"] = len(job["prompt_ids"])
+                    self._persist_jobs_locked(store.id)
 
             payload = store.scan()
             shot_now = next((s for s in payload["shots"] if s["code"] == job["code"]), None)
             matched = {i["file"] for i in (shot_now or {}).get("images") or []}
             if job["files"] and not (set(job["files"]) & matched):
                 job["warning"] = "图片已保存，目标镜头已删除或图片已被移出，可在未分配列表中查看"
-            set_status("done")
+            if recovering and len(job["files"]) < count:
+                raise ComfyError("已取回原任务输出，其余图片未提交，可按需重新生成")
+            with self.jobs_lock:
+                job["status"] = "done"
         except ComfyError as e:
             job["error"] = str(e)
             if job["files"]:
@@ -1926,7 +2116,8 @@ class Library:
                 job["finished_at"] = time.time()
                 if job["status"] != "done":
                     job["status"] = "error"
-            if job["files"]:
+                self._persist_jobs_locked(store.id)
+            if job["files"] and job["status"] == "error":
                 try:
                     store.scan()
                 except Exception:
@@ -2335,6 +2526,8 @@ class Library:
             dst = trash / f"{sid}-{time.strftime('%Y%m%d-%H%M%S')}"
             shutil.move(str(d), str(dst))
             self.stores.pop(sid, None)
+            with self.jobs_lock:
+                self.jobs = {k: j for k, j in self.jobs.items() if j["story"] != sid}
             if self.default_story == sid:
                 remaining = self._story_ids()
                 self.default_story = remaining[0] if remaining else None
@@ -2444,7 +2637,7 @@ class Handler(BaseHTTPRequestHandler):
         return urllib.parse.unquote(m.group(1)), (m.group(2) or "")
 
     def _serve_web(self, path: str) -> bool:
-        if path not in ("/", "/index.html", "/app.js", "/lettering.js", "/style.css"):
+        if path not in ("/", "/index.html", "/app.js", "/lettering.js", "/style.css", "/comic.js", "/comic.css"):
             return False
         name = "index.html" if path == "/" else path.lstrip("/")
         f = WEB_DIR / name
@@ -2504,6 +2697,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({**store.meta, "stats": library._light_stats(sid), "paths": store.paths()})
             if sub == "/state":
                 return self._json(store.get())
+            if sub == "/comic":
+                return self._json(comic.request(store, "load", {}, _write_json))
             if sub == "/jobs":
                 return self._json({"jobs": library.jobs_for(sid)})
             m = re.fullmatch(r"/jobs/([A-Za-z0-9_-]+)", sub)
@@ -2602,6 +2797,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "not found"}, 404)
             store = library.get(sid)
 
+            if sub in ("/comic/save", "/comic/preview", "/comic/export"):
+                return self._json(comic.request(store, sub.split("/")[-1], body, _write_json))
+            if sub == "/comic/reveal":
+                return self._json(self._reveal(store.exports_root / "comic"))
             if sub == "/assign":
                 files = body.get("files") or ([body["file"]] if body.get("file") else [])
                 return self._json(store.assign(files, body.get("code")))
@@ -2620,6 +2819,9 @@ class Handler(BaseHTTPRequestHandler):
             if sub == "/lettering/preview":
                 return self._json(store.preview_lettering(body["file"], body["items"],
                                                          body.get("full_size") is True))
+            recover = re.fullmatch(r"/jobs/([A-Za-z0-9_-]+)/recover", sub)
+            if recover:
+                return self._json({"job": library.recover_job(sid, recover.group(1))}, 202)
             if sub == "/generate":
                 job = library.generate(
                     sid, body.get("code") or "",
@@ -2648,7 +2850,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "not found"}, 404)
         except KeyError as e:
             return self._json({"error": f"missing field: {e}"}, 400)
-        except (StoryChanged, AnchorsChanged, LetteringChanged) as e:
+        except (StoryChanged, AnchorsChanged, LetteringChanged, comic.Changed) as e:
             return self._json({"error": str(e)}, 409)
         except ComfyError as e:
             return self._json({"error": str(e)}, 502)

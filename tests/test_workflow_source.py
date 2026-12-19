@@ -24,6 +24,18 @@ class WorkflowSourceTest(unittest.TestCase):
             workflow["7"]["inputs"]["width"] = 512
             self.assertEqual(server.workflow_source(workflow, self.templates), label)
 
+    def test_generation_details_preserve_text_and_follow_conditioning(self):
+        for template in self.templates.values():
+            workflow = copy.deepcopy(template["workflow"])
+            workflow["1360"]["inputs"]["prompt"] = "short\n  prompt"
+            details = server.generation_details(workflow)
+            texts = {p["label"]: p["text"] for p in details["prompts"]}
+            self.assertEqual(texts["正向提示词 · #1360"], "short\n  prompt")
+            self.assertEqual(texts["负向提示词 · #5"], workflow["5"]["inputs"]["text"])
+            sampler = next(node for node in workflow.values() if node["class_type"] == "KSampler")
+            self.assertIn(["步数", sampler["inputs"]["steps"]], details["params"])
+        self.assertEqual(server.generation_details(None), {"params": [], "prompts": []})
+
     def test_unknown_and_ambiguous_workflows(self):
         self.assertEqual(server.workflow_source(None, self.templates), "未知")
         workflow = copy.deepcopy(self.templates["原生"]["workflow"])

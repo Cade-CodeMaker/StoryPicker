@@ -6,6 +6,7 @@
   <title>故事工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f6fd0'/%3E%3Cpath d='M9 8h10a5 5 0 0 1 0 10H9z' fill='%23fff'/%3E%3Cpath d='M9 18h11v6H9z' fill='%237fb3ff'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/comic.css">
 </head>
 <body>
   <header class="topbar">
@@ -51,6 +52,7 @@
           <select class="select" id="shot-progress">
             <option value="all">全部</option>
             <option value="unpicked">未定稿</option>
+            <option value="no-candidates">无候选图</option>
             <option value="review">有候选图待选</option>
             <option value="layout">定稿待确认排版</option>
             <option value="picked">已定稿</option>
@@ -86,6 +88,7 @@
         <button class="tab" data-act="tab" data-tab="dialogue">对白</button>
         <button class="tab" data-act="tab" data-tab="tray">未匹配 <span id="tray-count" class="pill">0</span></button>
         <button class="tab" data-act="tab" data-tab="anchors">锚点 <span id="anchor-count" class="pill">0</span></button>
+        <button class="tab" data-act="tab" data-tab="comic">漫画排版</button>
         <button class="tab" data-act="tab" data-tab="export">导出</button>
         <button class="tab" data-act="tab" data-tab="knowledge">知识库</button>
         <div class="spacer"></div>
@@ -123,6 +126,7 @@
   <div id="toast" class="toast" hidden></div>
 
   <script src="/lettering.js"></script>
+  <script src="/comic.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

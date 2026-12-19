@@ -16,7 +16,10 @@ const context = {
   copyText: (text) => { copied = text; },
   handleCopyAct: (act) => { dialogAction = act; },
   findGroup: () => ({ prompt: "group prompt" }),
-  findLightboxItem: () => ({ embedded: "image prompt" }),
+  findLightboxItem: () => ({
+    embedded: "image prompt",
+    generation: { prompts: [{ text: "first" }, { text: "short\nnegative" }] },
+  }),
   findExport: () => ({ prompt: "export prompt" }),
 };
 vm.runInNewContext(source.slice(start, end), context);
@@ -31,6 +34,8 @@ async function click(act, data = {}) {
     ["copy-prompt", { code: "C1P33" }, "P33 prompt"],
     ["copy-group", { group: "g" }, "group prompt"],
     ["copy-embedded", { file: "f" }, "image prompt"],
+    ["copy-embedded", { file: "f", index: "1" }, "short\nnegative"],
+    ["copy-filename", { file: "镜头 01 & 02.png" }, "镜头 01 & 02.png"],
     ["copy-export", { file: "f" }, "export prompt"],
   ]) {
     copied = undefined;

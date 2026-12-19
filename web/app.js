@@ -1,6 +1,6 @@
 "use strict";
 
-const TABS = ["shots", "dialogue", "tray", "anchors", "export", "knowledge"];
+const TABS = ["shots", "dialogue", "tray", "anchors", "comic", "export", "knowledge"];
 const TABS_STORE = "story-picker-tabs-v1";
 const COMFY_PROFILE_STORE = "story-picker-comfy-profile";
 const SIZE_PRESETS = [
@@ -121,7 +121,7 @@ function writeDraft(key, base, value) {
   } catch (_) { return false; }
 }
 
-const ACTIVE_JOB = new Set(["queued", "running", "fetching"]);
+const ACTIVE_JOB = new Set(["submitting", "queued", "running", "fetching", "reconnecting"]);
 const isActiveJob = (j) => !!j && ACTIVE_JOB.has(j.status);
 const activeJob = (code) => (S.jobs || []).find((j) => j.code === code && isActiveJob(j));
 const activeJobsText = (code) => {
@@ -130,7 +130,8 @@ const activeJobsText = (code) => {
 };
 
 function jobStatusText(job) {
-  const label = { queued: "排队中", running: "运行中", fetching: "取图中",
+  const label = { submitting: "提交中", queued: "排队中", running: "运行中", fetching: "取图中",
+    reconnecting: `连接恢复中 · 第 ${job.retry_attempt} 次重试`,
     done: "已完成", error: "失败" }[job.status] || job.status;
   const secs = Math.round(job.elapsed || 0);
   const prof = job.profile_label ? ` · ${job.profile_label}` : "";
@@ -551,35 +552,41 @@ function renderJobQueue() {
           <div class="job-actions">
             ${shot ? `<button class="btn tiny ghost" data-act="jobs-locate" data-job="${esc(job.id)}"
               data-code="${esc(job.code)}" data-file="${esc(file || "")}">${file ? "查看候选图" : "定位镜头"}</button>` : ""}
+            ${job.can_recover ? `<button class="btn tiny primary" data-act="jobs-recover"
+              title="只查询原任务并取回缺少的图片，不会提交生图" data-job="${esc(job.id)}"
+              ${S.retryingJobs.has(job.id) ? "disabled" : ""}>重新获取结果</button>` : ""}
             ${shot && job.status === "error" ? `<button class="btn tiny" data-act="jobs-retry"
-              data-job="${esc(job.id)}" ${S.retryingJobs.has(job.id) ? "disabled" : ""}>用当前提示词重试</button>` : ""}
+              title="使用当前提示词提交新的生图任务" data-job="${esc(job.id)}" ${S.retryingJobs.has(job.id) ? "disabled" : ""}>重新生成</button>` : ""}
           </div>
         </article>`;
       }).join("")}
-    </section>`).join("") : `<p class="job-empty">${filter === "all" ? "本次服务运行中还没有生成任务。" : "没有符合筛选的任务。"}</p>`;
+    </section>`).join("") : `<p class="job-empty">${filter === "all" ? "当前故事还没有生成任务。" : "没有符合筛选的任务。"}</p>`;
   if (focused?.dataset?.job) {
     [...list.querySelectorAll("button")].find((button) => button.dataset.job === focused.dataset.job
       && button.dataset.act === focused.dataset.act && !button.disabled)?.focus({ preventScroll: true });
   }
 }
 
-async function retryGeneration(id) {
+async function retryGeneration(id, recover = false) {
   const original = S.jobs.find((job) => job.id === id && job.status === "error");
   if (!original || S.retryingJobs.has(id)) return;
   const sid = S.storyId;
   const status = $("#job-queue .job-queue-status");
   S.retryingJobs.add(id);
-  status.textContent = "正在重新提交…";
+  status.textContent = recover ? "正在查询原任务…" : "正在重新提交…";
   renderJobQueue();
   try {
     const body = { code: original.code, count: Math.max(1, original.count - original.files.length),
       profile: original.profile };
     if (original.size_override && original.size) [body.width, body.height] = original.size;
     if (!original.files.length && original.seed != null) body.seed = original.seed;
-    const { job } = await post(`${storyBase(sid)}/generate`, body);
+    const { job } = recover
+      ? await post(`${storyBase(sid)}/jobs/${enc(id)}/recover`)
+      : await post(`${storyBase(sid)}/generate`, body);
     if (S.storyId !== sid) return;
-    S.jobs = [job, ...S.jobs];
-    status.textContent = "重试已加入队列。";
+    S.jobs = [job, ...S.jobs.filter(j => j.id !== job.id)];
+    if (recover && job.batch_id) S.batchNotified.delete(job.batch_id);
+    status.textContent = recover ? "已开始追踪原任务，未提交新生图请求。" : "新任务已加入队列。";
     startJobPolling();
     renderShotJobDots();
     renderJobStatusOnly();
@@ -635,6 +642,7 @@ async function pollJobs() {
     for (const j of S.jobs) {
       const prev = old.get(j.id);
       if (!prev) continue;
+      if (j.files.length > prev.files.length) changed = true;
       if (j.status === "done" && prev.status !== "done") {
         changed = true;
         if (j.batch_id) {
@@ -671,6 +679,7 @@ async function pollJobs() {
     if (changed) {
       try { S.state = await api(`${storyBase(sid)}/state`); } catch (_) { /* ignore */ }
       if (sid !== S.storyId) return;
+      renderJobQueue();
       if (S.tab === "shots" && !S.editing) {
         const view = $("#view");
         const scroll = view ? view.scrollTop : 0;
@@ -1196,6 +1205,7 @@ async function leaveAnchorEdit() {
 }
 
 async function leaveAllEdits() {
+  if (S.tab === "comic" && !(await Comic.flush())) return false;
   if (!(await leaveEdit())) return false;
   if (!(await leaveAnchorEdit())) return false;
   return true;
@@ -1495,6 +1505,7 @@ function visibleShots() {
   const query = S.query.trim().toLowerCase();
   return (S.state?.shots || []).filter((shot) => {
     if (S.onlyUnpicked && shot.picked) return false;
+    if (S.shotProgress === "no-candidates" && shot.images.length) return false;
     if (S.shotProgress === "review" && (shot.picked || !shot.images.length)) return false;
     if (S.shotProgress === "picked" && !shot.picked) return false;
     if (S.shotProgress === "layout" && !shotNeedsLayout(shot)) return false;
@@ -1818,6 +1829,7 @@ function prettyPrompt(prompt) {
 
 function renderView() {
   if (!S.state) return;
+  if (S.tab === "comic") return Comic.open($("#view"), storyBase());
   if (S.tab === "tray") renderTray();
   else if (S.tab === "dialogue") renderDialogueView();
   else if (S.tab === "anchors") renderAnchorsView();
@@ -1867,13 +1879,17 @@ function renderShot() {
           ${img.attached === "manual" ? `<span class="badge manual">手动</span>` : ""}
         </button>
         <div class="card-body">
-          <div class="file" title="${esc(img.file)}">${esc(img.file)}</div>
+          <div class="image-name">
+            <div class="file" title="${esc(img.file)}">${esc(img.file)}</div>
+            <button class="btn tiny ghost" data-act="copy-filename" data-file="${esc(img.file)}">复制图片名</button>
+          </div>
           <div class="meta">${img.w}×${img.h}${img.seed != null ? ` · seed ${img.seed}` : ""} · ${esc(img.source || "未知")} · ${fmtDate(img.mtime)}</div>
           <div class="card-actions">
             <button class="btn tiny ${picked ? "ok" : ""}" data-act="pick"
                     data-code="${esc(shot.code)}" data-file="${esc(img.file)}" ${picked ? "disabled" : ""}>
               ${picked ? "已定稿" : "设为定稿"}
             </button>
+            <button class="btn tiny ghost" data-act="zoom" data-scope="shot" data-id="${esc(shot.code)}" data-file="${esc(img.file)}">生成信息</button>
             <button class="btn tiny ghost" data-act="detach" data-file="${esc(img.file)}">移出</button>
           </div>
         </div>
@@ -2601,6 +2617,21 @@ function syncReviewScroll(source, target) {
   }
 }
 
+function renderGeneration(item) {
+  const { params = [], prompts = [] } = item.generation || {};
+  const texts = prompts.length ? prompts : item.embedded ? [{ label: "图内文本", text: item.embedded }] : [];
+  return `<details class="lb-inspector" open>
+    <summary>生成参数与提示词</summary>
+    ${params.length ? `<dl class="generation-params">${params.map(([key, value]) =>
+      `<dt>${esc(key)}</dt><dd>${esc(String(value))}</dd>`).join("")}</dl>`
+      : '<p class="lb-meta">未读取到更多生成参数。</p>'}
+    ${texts.map((entry, i) => `<div class="lb-actions">
+      <span class="lb-meta">${esc(entry.label)}</span>
+      <button class="btn tiny ghost" data-act="copy-embedded" data-file="${esc(item.file)}" data-index="${i}">复制</button>
+    </div><pre class="lb-prompt">${esc(entry.text)}</pre>`).join("") || '<p class="lb-meta">未读取到图内提示词。</p>'}
+  </details>`;
+}
+
 function renderLightbox() {
   const lb = S.lb;
   if (!lb) return;
@@ -2648,6 +2679,10 @@ function renderLightbox() {
       <div class="lb-meta">${item.w}×${item.h}${item.seed != null ? ` · seed ${item.seed}` : ""} · ${esc(item.source || "未知")} · ${fmtDate(item.mtime)} · ${lb.index + 1}/${lb.items.length}</div>
 
       ${lb.exportMode ? "" : `
+      <div class="image-name">
+        <span class="file" title="${esc(item.file)}">${esc(item.file)}</span>
+        <button class="btn tiny ghost" data-act="copy-filename" data-file="${esc(item.file)}">复制图片名</button>
+      </div>
       <div class="lb-actions">
         ${code ? '<button class="btn tiny" data-act="lb-lettering">编辑对白与排版</button>' : ""}
         ${code && !picked ? `<button class="btn tiny" data-act="lb-pick" data-code="${esc(code)}" data-file="${esc(item.file)}">设为定稿</button>` : ""}
@@ -2673,12 +2708,12 @@ function renderLightbox() {
             : "图内提示词未包含任何当前台账提示词（旧版或改写版）。"}
       </div>
 
-      <details class="lb-inspector"><summary>${lb.exportMode ? "定稿提示词" : "图内提示词"}</summary>
+      ${lb.exportMode ? `<details class="lb-inspector"><summary>定稿提示词</summary>
       <div class="lb-actions">
-        <button class="btn tiny ghost" data-act="${lb.exportMode ? "copy-export" : "copy-embedded"}" data-file="${esc(item.file)}">复制</button>
+        <button class="btn tiny ghost" data-act="copy-export" data-file="${esc(item.file)}">复制</button>
       </div>
       <pre class="lb-prompt">${esc(item.embedded || item.prompt || "（没有读取到内嵌提示词）")}</pre>
-      </details>
+      </details>` : renderGeneration(item)}
     </aside>`;
   const root = $("#lightbox");
   const scrollers = root.querySelectorAll(".lb-image-scroll");
@@ -3144,9 +3179,11 @@ document.addEventListener("click", async (e) => {
     } else if (act === "copy-prompt") {
       const shot = S.state.shots.find((s) => s.code === el.dataset.code);
       if (shot) copyText(shot.prompt);
+    } else if (act === "copy-filename") {
+      copyText(el.dataset.file);
     } else if (act === "copy-embedded") {
       const item = findLightboxItem(el.dataset.file);
-      if (item) copyText(item.embedded || "");
+      if (item) copyText(item.generation?.prompts?.[el.dataset.index]?.text || item.embedded || "");
     } else if (act === "copy-export") {
       const m = findExport(el.dataset.file);
       if (m) copyText(m.prompt || "");
@@ -3160,6 +3197,7 @@ document.addEventListener("click", async (e) => {
       if (!(await leaveAllEdits())) return;
       el.disabled = true;
       S.state = await post(`${storyBase()}/rescan`, {});
+      if (S.tab === "comic") $("#view").replaceChildren();
       render();
       refreshLibraryQuiet();
       toast("已重新扫描");
@@ -3174,8 +3212,8 @@ document.addEventListener("click", async (e) => {
       $("#job-queue").close();
     } else if (act === "jobs-refresh") {
       await loadJobs();
-    } else if (act === "jobs-retry") {
-      await retryGeneration(el.dataset.job);
+    } else if (act === "jobs-retry" || act === "jobs-recover") {
+      await retryGeneration(el.dataset.job, act === "jobs-recover");
     } else if (act === "jobs-locate") {
       const shot = S.state.shots.find((shot) => shot.code === el.dataset.code);
       if (!shot) return;
@@ -3538,6 +3576,10 @@ window.addEventListener("hashchange", async () => {
     return;
   }
   try {
+    if (S.tab === "comic" && !(await Comic.flush())) {
+      syncHash();
+      return;
+    }
     await openRoute(route);
   } catch (err) {
     toast(err.message || String(err), "err");

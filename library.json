@@ -4,7 +4,7 @@
   "knowledge_dir": "knowledge",
   "templates_dir": "templates",
   "port": 8790,
-  "default_story": "story-01",
+  "default_story": "comic-style-lab",
   "comfy": {
     "url": "http://127.0.0.1:18188",
     "timeout": 900,

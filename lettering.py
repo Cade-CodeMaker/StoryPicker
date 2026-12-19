@@ -222,6 +222,11 @@ def render(path, items, *, measure_only=False):
         else:
             image = ImageOps.exif_transpose(source).convert("RGBA")
             width, height = image.size
+    return draw_items(image, items, width, height)
+
+
+def draw_items(image, items, width, height):
+    """Draw on an RGBA image, or measure only if image is None."""
     overflow = []
     draw = ImageDraw.Draw(image) if image is not None else None
     render_fonts = {}
