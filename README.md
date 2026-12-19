@@ -401,6 +401,14 @@ panel 字段包括 title、story、notes、size、status、style、role、form �
 
 所有故事级接口都以 `/api/stories/<id>` 开头。
 
+工作台首次打开时建立图片索引，日常编辑复用索引。移动镜头只更新清单中的引用顺序，保留备份和外部修改检查。外部工具增删图片后，重新打开故事会检查图片目录。原地替换图片、修改工作流模板或需要强制校验全部镜头时，可点击「重新扫描」。
+
+默认接口仍返回完整状态。工作台使用以下可选参数减少传输量。
+
+- `GET /api/library?compact=1` 只读取故事信息和清单计数，打开故事管理器时再获取完整统计。
+- `GET /api/stories/<id>/state?compact=1` 省略每张图的生成参数和内嵌文本。附加 `known=<revision>` 时，版本未变会返回 `{"unchanged":true}`。
+- 镜头、幕、提示词、归入和定稿写入请求可携带 `_base`，值为客户端当前的 `revision`。响应含 `base` 时，按返回的列表顺序、按 ID 合并每行字段，缺省的列表沿用原列表。响应不含 `base` 时使用完整快照替换本地状态。`_base` 只用于选择响应格式。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | `{ok, app, library, stories, default_story, port}` |
@@ -414,6 +422,7 @@ panel 字段包括 title、story、notes、size、status、style、role、form �
 | PATCH | `/api/stories/<id>` | `{title}` 改名 |
 | DELETE | `/api/stories/<id>` | 归档到 `stories/_trash/` |
 | GET | `/api/stories/<id>/state` | 镜头、图片、分组、统计 |
+| GET | `/api/stories/<id>/image-details?file=<文件名>` | 单张图的生成参数与内嵌提示词 |
 | POST | `/api/stories/<id>/assign` | `{files, code}`，`code: null` 移出 |
 | POST | `/api/stories/<id>/pick` | `{code, file}` 设定稿 |
 | POST | `/api/stories/<id>/prompt` | `{code, prompt}` 写回提示词 |

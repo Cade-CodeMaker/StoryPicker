@@ -101,7 +101,44 @@ async function api(path, opts = {}) {
   return data;
 }
 
-const post = (path, body = {}) => api(path, { method: "POST", body });
+function mergeState(previous, delta) {
+  if (!delta.base) return delta;
+  if (delta.base !== previous.revision) throw new Error("故事版本已变化，请刷新");
+  const { base, ...state } = delta;
+  for (const field of ["shots", "groups"]) {
+    if (!state[field]) {
+      state[field] = previous[field];
+      continue;
+    }
+    const old = new Map(previous[field].map(row => [row.id, row]));
+    state[field] = state[field].map(row =>
+      Object.keys(row).length === 1 ? old.get(row.id) : { ...old.get(row.id), ...row });
+  }
+  return state;
+}
+
+const cachedStories = new Map();
+async function readState(sid, previous = cachedStories.get(sid)) {
+  const known = previous?.revision ? "&known=" + enc(previous.revision) : "";
+  const data = await api(storyBase(sid) + "/state?compact=1" + known);
+  return data.unchanged ? previous : data;
+}
+
+async function post(path, body = {}) {
+  const sid = S.storyId;
+  const previous = S.state;
+  const edit = previous?.revision && path.startsWith(storyBase(sid) + "/") &&
+    /\/(assign|pick|prompt|rescan|(add|move|update|delete)-(shot|act))$/.test(path);
+  const data = await api(path, { method: "POST", body: edit ? { ...body, _base: previous.revision } : body });
+  if (!edit) return data;
+  if (sid !== S.storyId) throw new Error("已切换故事，保存结果将在下次打开时显示");
+  if (previous !== S.state) {
+    const latest = await readState(sid, S.state);
+    if (sid !== S.storyId) throw new Error("已切换故事");
+    return { ...latest, backup: data.backup, new_code: data.new_code };
+  }
+  return mergeState(previous, data);
+}
 const patch = (path, body = {}) => api(path, { method: "PATCH", body });
 const del = (path) => api(path, { method: "DELETE" });
 
@@ -677,7 +714,11 @@ async function pollJobs() {
       if (warned) toast(warned.warning, "warn");
     }
     if (changed) {
-      try { S.state = await api(`${storyBase(sid)}/state`); } catch (_) { /* ignore */ }
+      const previous = S.state;
+      try {
+        const state = await readState(sid, previous);
+        if (sid === S.storyId && previous === S.state) S.state = state;
+      } catch (_) { /* ignore */ }
       if (sid !== S.storyId) return;
       renderJobQueue();
       if (S.tab === "shots" && !S.editing) {
@@ -863,6 +904,7 @@ function closeDialog(result) {
 function openManager() {
   S.manager = { renaming: null };
   renderManager();
+  refreshLibraryQuiet();
 }
 
 function closeManager() {
@@ -889,7 +931,7 @@ function renderManager() {
             ? `<input id="rename-input" class="input" value="${esc(s.title)}" data-id="${esc(s.id)}">`
             : `<div class="manager-title">${esc(s.title)} ${s.id === S.storyId ? '<span class="chip ok">当前</span>' : ""}</div>`}
           <div class="manager-sub">
-            <code>${esc(s.id)}</code> · ${s.shots} 镜 / ${s.images} 图 / ${s.picked} 定稿 / ${s.anchors ?? 0} 锚点
+            <code>${esc(s.id)}</code> · ${s.shots} 镜 / ${s.images ?? "…"} 图 / ${s.picked ?? "…"} 定稿 / ${s.anchors ?? 0} 锚点
           </div>
         </div>
         <div class="manager-actions">
@@ -1368,6 +1410,8 @@ function renderStorySelect() {
 
 function render() {
   if (!S.lib) return;
+  const summary = storyById(S.storyId);
+  if (summary && S.state?.story?.id === S.storyId) Object.assign(summary, S.state.stats);
   renderStoryTabs();
   renderStorySelect();
   renderComfyProfileSelect();
@@ -1496,7 +1540,8 @@ async function manageStructure(action, el) {
   S.state = await post(`${storyBase()}/${action}`, body);
   if (action === "add-shot") S.selectedCode = S.state.new_code;
   S.anchors = null;
-  render();
+  if (action.startsWith("move-")) renderOrder();
+  else render();
   if (action === "add-shot") startEdit(S.selectedCode);
   toast("已保存");
 }
@@ -1598,6 +1643,14 @@ function renderShotJobDots() {
   });
 }
 
+function renderOrder() {
+  if (S.tab !== "shots") return render();
+  renderShotList();
+  const shot = S.state.shots.find(s => s.code === S.selectedCode);
+  const label = $("#view .code-big");
+  if (shot && label) label.textContent = shot.label;
+}
+
 let structureDrag = null;
 document.addEventListener("dblclick", async (event) => {
   const target = event.target.closest("[data-rename-act], [data-rename-shot]");
@@ -1688,11 +1741,22 @@ document.addEventListener("drop", async (event) => {
       const index = target.dataset.dragShot ? shots.findIndex((s) => s.code === target.dataset.dragShot) + (after ? 1 : 0) : shots.length;
       body = { code: drag.id, act_id: actId, index };
     }
+    // Preview the move without changing the authoritative order used by requests.
+    const list = $("#shot-list");
+    const node = list.querySelector(".dragging");
+    const destination = drag.kind === "act" ? target.closest(".act-group") : target;
+    if (node && destination) {
+      const row = drag.kind === "act" ? node.closest(".act-group") : node;
+      if (drag.kind === "shot" && !target.dataset.dragShot) {
+        target.closest(".act-group").querySelector(".act-drop").before(row);
+      } else if (after) destination.after(row);
+      else destination.before(row);
+    }
     S.state = await post(`${storyBase()}/move-${drag.kind}`, body);
     S.anchors = null;
-    render();
+    renderOrder();
     toast("顺序已更新");
-  } catch (err) { toast(err.message || String(err), "err"); }
+  } catch (err) { renderSidebar(); toast(err.message || String(err), "err"); }
   finally { document.querySelectorAll(".dragging, .drop-before, .drop-after, .drop-inside").forEach((el) => el.classList.remove("dragging", "drop-before", "drop-after", "drop-inside")); }
 });
 document.addEventListener("dragend", () => {
@@ -2618,6 +2682,7 @@ function syncReviewScroll(source, target) {
 }
 
 function renderGeneration(item) {
+  if (!item.generation) return '<div class="lb-inspector">正在读取生成信息…</div>';
   const { params = [], prompts = [] } = item.generation || {};
   const texts = prompts.length ? prompts : item.embedded ? [{ label: "图内文本", text: item.embedded }] : [];
   return `<details class="lb-inspector" open>
@@ -2636,6 +2701,19 @@ function renderLightbox() {
   const lb = S.lb;
   if (!lb) return;
   const item = lb.items[lb.index];
+  if (!lb.exportMode && !item.generation && lb.loading !== item) {
+    lb.loading = item;
+    api(storyBase() + "/image-details?file=" + enc(item.file)).then(details => {
+      Object.assign(item, details);
+      if (S.lb === lb && lb.items[lb.index] === item) {
+        $("#lightbox .lb-inspector").outerHTML = renderGeneration(item);
+      }
+    }).catch(err => {
+      if (S.lb === lb && lb.items[lb.index] === item) {
+        $("#lightbox .lb-inspector").textContent = err.message;
+      }
+    }).finally(() => { if (lb.loading === item) lb.loading = null; });
+  }
   const code = lb.code;
   const status = lb.exportMode
     ? "定稿导出"
@@ -2780,7 +2858,9 @@ async function refreshLibraryQuiet() {
   } catch (_) { /* ignore */ }
 }
 
+let routeVersion = 0;
 async function openRoute(route) {
+  const version = ++routeVersion;
   if (!S.lib || !S.lib.stories.length) {
     S.state = null;
     renderNoStories();
@@ -2791,13 +2871,20 @@ async function openRoute(route) {
   if (!S.tabs.includes(sid)) S.tabs.push(sid);
 
   if (sid !== S.storyId || !S.state) {
-    if (S.storyId && S.storyId !== sid) captureTabRoute(S.storyId);
+    const state = await readState(sid);
+    if (version !== routeVersion) return;
+    if (S.storyId && S.storyId !== sid) {
+      captureTabRoute(S.storyId);
+      if (S.state) cachedStories.set(S.storyId, S.state);
+      if (cachedStories.size > 6) cachedStories.delete(cachedStories.keys().next().value);
+    }
+    cachedStories.delete(sid);
     closeSizePicker();
     stopJobPolling();
     S.jobs = [];
     S.selectedCodes = new Set();
     S.storyId = sid;
-    S.state = await api(`${storyBase(sid)}/state`);
+    S.state = state;
     const stored = S.tabRoutes[sid] || {};
     S.editing = null;
     S.expanded = !!stored.expanded;
@@ -2842,7 +2929,13 @@ async function openRoute(route) {
     if (route.rest) await loadKnowFile(route.rest);
   }
 
-  await loadJobs();
+  if (version !== routeVersion) return;
+  loadJobs().then(() => {
+    if (version === routeVersion) {
+      renderShotJobDots();
+      renderJobStatusOnly();
+    }
+  });
   const scrollTop = S.tabRoutes[sid]?.scrollTop;
   render();
   if (scrollTop) {
@@ -2880,7 +2973,6 @@ async function switchStory(sid) {
   const route = S.tabRoutes[sid] || { tab: "shots", rest: "" };
   try {
     await openRoute({ story: sid, tab: route.tab || "shots", rest: route.rest || "" });
-    refreshLibraryQuiet();
   } catch (err) {
     toast(err.message || String(err), "err");
     renderStorySelect();
@@ -3592,9 +3684,9 @@ window.addEventListener("hashchange", async () => {
 
 (async function boot() {
   try {
-    S.lib = await api("/api/library");
+    S.lib = await api("/api/library?compact=1");
     S.comfyProfile = loadSavedComfyProfile();
-    await refreshComfy();
+    refreshComfy();
     if (!S.lib.stories.length) {
       renderNoStories();
       return;

@@ -72,22 +72,6 @@ def norm_ws(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
 
-def find_contained(text: str, shots: list[dict]) -> dict | None:
-    t = norm_ws(text)
-    if not t:
-        return None
-    hits = [s for s in shots if s["prompt"] and norm_ws(s["prompt"]) in t]
-    if not hits:
-        return None
-    hits.sort(key=lambda s: len(s["prompt"]), reverse=True)
-    return hits[0]
-
-
-# --------------------------------------------------------------------------- #
-# PNG metadata
-# --------------------------------------------------------------------------- #
-
-
 def walk_strings(obj, acc: list[str], min_len: int = 120):
     if isinstance(obj, str):
         if len(obj) >= min_len:
@@ -236,22 +220,6 @@ def read_png_meta(path: Path) -> dict:
         "mtime": path.stat().st_mtime,
         "workflow": data if isinstance(data, dict) else None,
     }
-
-
-def choose_prompt(texts: list[str], shots: list[dict]) -> dict:
-    best = None
-    for t in texts:
-        a = norm_ws(t)
-        if not a:
-            continue
-        shot = find_contained(a, shots)
-        rank = (1 if shot else 0, len(a))
-        if best is None or rank > best[0]:
-            best = (rank, a, shot)
-    if not best:
-        return {"prompt": "", "matched": None}
-    _, prompt, shot = best
-    return {"prompt": prompt, "matched": shot["code"] if shot else None}
 
 
 def _load_json(path: Path, default):
@@ -500,6 +468,63 @@ def build_style_anchor_body(style: dict) -> str:
     return "\n\n".join(parts)
 
 
+class PromptIndex:
+    """Cache text matches independently of image ownership and shot order."""
+    def __init__(self):
+        self.prompts = {}
+        self.normalized = {}
+        self.texts = {}
+
+    def update(self, shots):
+        current = {s["code"]: s["prompt"] for s in shots if s["prompt"]}
+        changes = {k: norm_ws(v) for k, v in current.items() if self.prompts.get(k) != v}
+        removed = self.prompts.keys() - current.keys()
+        if changes or removed:
+            invalid = removed.union(changes)
+            for k in invalid:
+                self.normalized.pop(k, None)
+            self.normalized.update(changes)
+            for text, hits in self.texts.values():
+                hits.difference_update(invalid)
+                hits.update(k for k, p in changes.items() if p in text)
+        self.prompts = current
+
+    def choose(self, texts):
+        best, matches = "", set()
+        for raw in texts:
+            if raw not in self.texts:
+                text = norm_ws(raw)
+                self.texts[raw] = text, {k for k, p in self.normalized.items() if p in text}
+            text, hits = self.texts[raw]
+            if text and (bool(hits), len(text)) > (bool(matches), len(best)):
+                best, matches = text, hits
+        longest = max((len(self.prompts[k]) for k in matches), default=0)
+        return best, [k for k in matches if len(self.prompts[k]) == longest]
+
+
+def compact_state(state, previous=None):
+    """Web view. A delta is valid only against the exact snapshot the client has."""
+    def summary(img):
+        return {k: v for k, v in img.items() if k not in ("generation", "embedded")}
+
+    result = {k: v for k, v in state.items() if k not in ("shots", "groups")}
+    if previous:
+        result["base"] = previous["revision"]
+    for field, children in (("shots", "images"), ("groups", "files")):
+        old = {x["id"]: x for x in previous[field]} if previous else {}
+        if previous and state[field] == previous[field]:
+            continue
+        rows = []
+        for row in state[field]:
+            prior = old.get(row["id"], {})
+            change = {k: v for k, v in row.items() if k == "id" or k not in prior or prior[k] != v}
+            if children in change:
+                change[children] = [summary(img) for img in change[children]]
+            rows.append(change)
+        result[field] = rows
+    return result
+
+
 class Store:
     def __init__(self, library: "Library", meta: dict):
         self.library = library
@@ -519,6 +544,12 @@ class Store:
         self.lock = threading.RLock()
         self.story_hash = None
         self.payload = None
+        self.documents = story_files.LinkedCache()
+        self.index = None
+        self.directory_stamp = None
+        self.details = {}
+        self.matcher = PromptIndex()
+        self.group_ties = {}
         self.meta_cache = _load_json(self.cache_path, {})
         self.anchors = AnchorStore(self)
 
@@ -535,118 +566,182 @@ class Store:
             "state": str(self.state_dir),
         }
 
-    def _meta_key(self, p: Path) -> str:
-        st = p.stat()
-        return f"{p.name}|{st.st_mtime_ns}|{st.st_size}"
-
     def thumb_path(self, name: str) -> Path:
         st = (self.images_dir / name).stat()
         key = hashlib.sha1(f"{name}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:20]
         return self.cache_dir / "thumbs" / f"{key}.webp"
 
+    def _index_images(self, names=None, *, reconcile=False):
+        """Reconcile directory changes on open, or just index explicitly imported files."""
+        full = names is None
+        if full:
+            self.images_dir.mkdir(parents=True, exist_ok=True)
+            stamp = self.images_dir.stat().st_mtime_ns
+            with os.scandir(self.images_dir) as files:
+                pending = [(f.name, f.stat()) for f in files
+                           if f.is_file() and Path(f.name).suffix.lower() in IMAGE_EXTS]
+            pending.sort(key=lambda item: item[0].lower())
+        else:
+            pending = [(name, (self.images_dir / name).stat()) for name in names
+                       if Path(name).suffix.lower() in IMAGE_EXTS]
+        keys = {name: f"{name}|{st.st_mtime_ns}|{st.st_size}" for name, st in pending}
+        if reconcile and keys == {name: entry[0] for name, entry in self.index.items()}:
+            self.directory_stamp = stamp
+            return
+        if not full:
+            keys = {name: key for name, key in keys.items()
+                    if name not in self.index or self.index[name][0] != key}
+            if not keys:
+                return
+        templates = {}
+        for pid, label in (("native", "原生"), ("fast", "加速")):
+            try:
+                templates[label] = self.library.load_comfy_template(pid)
+            except (ComfyError, OSError, ValueError):
+                pass
+        index = {} if full else self.index.copy()
+        for name, key in keys.items():
+            if reconcile and name in self.index and self.index[name][0] == key:
+                index[name] = self.index[name]
+                continue
+            meta = self.meta_cache.get(key)
+            if not meta or "workflow" not in meta:
+                meta = read_png_meta(self.images_dir / name)
+                meta["name"] = name
+            seed = meta["seed"]
+            image = dict(file=name, w=meta["size"][0], h=meta["size"][1],
+                         seed=str(seed) if seed is not None and abs(seed) >= 2**53 else seed,
+                         generation=generation_details(meta.get("workflow")),
+                         source=workflow_source(meta.get("workflow"), templates),
+                         mtime=meta["mtime"])
+            index[name] = key, meta, image
+        cache = {key: meta for key, meta, _ in index.values()}
+        if cache != self.meta_cache:
+            _write_json(self.cache_path, cache)
+        self.meta_cache = cache
+        self.index = index
+        if full:
+            self.directory_stamp = stamp
+            self.matcher = PromptIndex()
+        self.payload = None
+
     def scan(self) -> dict:
         with self.lock:
-            data, _, self.story_hash = story_files.read(self.story_path)
+            documents = story_files.LinkedCache()
+            data, _, digest = story_files.read(self.story_path, documents)
             structure.validate(data)
-            shots = structure.shots(data)
-            self.images_dir.mkdir(parents=True, exist_ok=True)
-            files = sorted(
-                [p for p in self.images_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS],
-                key=lambda p: p.name.lower(),
-            )
-            by_code = defaultdict(list)
-            groups = {}
-            meta_cache = {}
-            auto_count = 0
-            manual_count = 0
-            links = {record["src"]: (shot["id"], record) for shot in shots for record in shot["candidates"]}
-            templates = {}
-            for pid, label in (("native", "原生"), ("fast", "加速")):
-                try:
-                    templates[label] = self.library.load_comfy_template(pid)
-                except (ComfyError, OSError, ValueError):
-                    pass
+            self._index_images()
+            self.documents, self.story_hash = documents, digest
+            return self._publish(data)
 
-            for p in files:
-                key = self._meta_key(p)
-                meta = self.meta_cache.get(key)
-                if not meta or "workflow" not in meta:
-                    meta = read_png_meta(p)
-                    meta["name"] = p.name
-                meta_cache[key] = meta
-
-                chosen = choose_prompt(meta["texts"], shots)
-                img = {
-                    "file": p.name,
-                    "w": meta["size"][0],
-                    "h": meta["size"][1],
-                    "seed": str(meta["seed"]) if meta["seed"] is not None and abs(meta["seed"]) >= 2**53 else meta["seed"],
-                    "generation": generation_details(meta.get("workflow")),
-                    "source": workflow_source(meta.get("workflow"), templates),
-                    "mtime": meta["mtime"],
-                    "embedded": chosen["prompt"],
-                    "contained": bool(chosen["matched"]),
-                }
-
-                relation = links.get(p.relative_to(self.dir).as_posix())
-                if relation:
-                    code, record = relation
-                    img["id"] = record["id"]
-                    img["attached"] = record["source"]
-                    manual = record["source"] == "manual"
-                    if manual:
-                        manual_count += 1
-                    else:
-                        auto_count += 1
-                    by_code[code].append(img)
+    def _publish(self, data):
+        shots = structure.shots(data)
+        self.matcher.update(shots)
+        self.group_ties = {}
+        order = {s["code"]: i for i, s in enumerate(shots)}
+        by_code = defaultdict(list)
+        groups = {}
+        auto_count = manual_count = 0
+        links = {r["src"]: (s["id"], r) for s in shots for r in s["candidates"]}
+        prefix = self.images_dir.relative_to(self.dir)
+        details = {}
+        for name, (_, meta, base) in self.index.items():
+            prompt, hits = self.matcher.choose(meta["texts"])
+            img = dict(base, embedded=prompt, contained=bool(hits))
+            details[name] = img
+            relation = links.get((prefix / name).as_posix())
+            if relation:
+                code, record = relation
+                img.update(id=record["id"], attached=record["source"])
+                if record["source"] == "manual":
+                    manual_count += 1
                 else:
-                    img["attached"] = None
-                    gid = hashlib.sha1((chosen["prompt"] or p.name).encode("utf-8")).hexdigest()[:12]
-                    g = groups.setdefault(gid, {"id": gid, "prompt": chosen["prompt"], "suggested": chosen["matched"], "files": []})
-                    g["files"].append(img)
+                    auto_count += 1
+                by_code[code].append(img)
+            else:
+                img["attached"] = None
+                gid = hashlib.sha1((prompt or name).encode("utf-8")).hexdigest()[:12]
+                if gid not in groups:
+                    if len(hits) > 1:
+                        self.group_ties[gid] = hits
+                    groups[gid] = dict(id=gid, prompt=prompt, files=[],
+                                       suggested=min(hits, key=order.get, default=None))
+                groups[gid]["files"].append(img)
 
-            for g in groups.values():
-                g["files"].sort(key=lambda x: (x["mtime"], x["file"]))
+        for g in groups.values():
+            g["files"].sort(key=lambda x: (x["mtime"], x["file"]))
 
-            out_shots = []
-            for s in shots:
-                imgs = sorted(by_code.get(s["code"], []), key=lambda x: (x["mtime"], x["file"]))
-                picked = next((i["file"] for i in imgs if i["id"] == s["selected"]), None)
-                public = {k: v for k, v in s.items() if k not in ("candidates", "dialogue", "selected")}
-                out_shots.append({**public, "images": imgs, "picked": picked})
+        out_shots = []
+        for s in shots:
+            imgs = sorted(by_code[s["code"]], key=lambda x: (x["mtime"], x["file"]))
+            picked = next((i["file"] for i in imgs if i["id"] == s["selected"]), None)
+            public = {k: v for k, v in s.items() if k not in ("candidates", "dialogue", "selected")}
+            out_shots.append({**public, "images": imgs, "picked": picked})
 
-            group_list = sorted(groups.values(), key=lambda g: (-len(g["files"]), g["files"][0]["file"]))
-            attached = auto_count + manual_count
-            picked_count = sum(1 for s in out_shots if s["picked"])
-            anchor_count = len(data["anchors"])
-            self.payload = {
-                "story": self.meta,
-                "story_path": str(self.story_path),
-                "images_dir": str(self.images_dir),
-                "paths": self.paths(),
-                "acts": structure.acts(data),
-                "shots": out_shots,
-                "groups": group_list,
-                "stats": {
-                    "shots": len(out_shots),
-                    "images": len(files),
-                    "auto": auto_count,
-                    "manual": manual_count,
-                    "attached": attached,
-                    "unmatched": len(files) - attached,
-                    "picked": picked_count,
-                    "anchors": anchor_count,
-                },
-                "generated_at": time.time(),
-            }
-            self.meta_cache = meta_cache
-            _write_json(self.cache_path, meta_cache)
+        attached = auto_count + manual_count
+        self.details = details
+        self.payload = {
+            "story": dict(self.meta), "story_path": str(self.story_path),
+            "images_dir": str(self.images_dir), "paths": self.paths(),
+            "acts": structure.acts(data), "shots": out_shots,
+            "groups": sorted(groups.values(), key=lambda g: (-len(g["files"]), g["files"][0]["file"])),
+            "stats": dict(shots=len(shots), images=len(details), auto=auto_count,
+                          manual=manual_count, attached=attached, unmatched=len(details) - attached,
+                          picked=sum(bool(s["picked"]) for s in out_shots), anchors=len(data["anchors"])),
+            "generated_at": time.time(), "revision": uuid.uuid4().hex,
+        }
+        return self.payload
+
+    def _publish_order(self, data, previous):
+        """Moves only affect positions, act names and equally ranked suggestions."""
+        old = {s["code"]: s for s in previous["shots"]}
+        shots = []
+        for i, act in enumerate(data["acts"], 1):
+            for j, shot in enumerate(act["shots"], 1):
+                shots.append(dict(old[shot["id"]], act_id=act["id"], act=act["title"], label=f"A{i}P{j}"))
+        groups = previous["groups"]
+        if self.group_ties:
+            order = {s["code"]: i for i, s in enumerate(shots)}
+            groups = [dict(g, suggested=min(self.group_ties[g["id"]], key=order.get))
+                      if g["id"] in self.group_ties else g for g in groups]
+        self.payload = dict(previous, story=dict(self.meta), acts=structure.acts(data), shots=shots,
+                            groups=groups, generated_at=time.time(), revision=uuid.uuid4().hex)
+        return self.payload
+
+    def get(self, check_images=False) -> dict:
+        with self.lock:
+            if self.index is None:
+                return self.scan()
+            if check_images and (not self.images_dir.is_dir() or
+                                 self.images_dir.stat().st_mtime_ns != self.directory_stamp):
+                self._index_images(reconcile=True)
+            if self.payload is None or not self.documents.unchanged(self.story_path):
+                self.payload = None
+                data, _, digest = story_files.read(self.story_path, self.documents)
+                structure.validate(data)
+                self.story_hash = digest
+                return self._publish(data)
             return self.payload
 
-    def get(self) -> dict:
-        if self.payload is None:
-            return self.scan()
-        return self.payload
+    def edit(self, action, body):
+        with self.lock:
+            previous = self.payload
+            if action == "assign":
+                files = body.get("files") or ([body["file"]] if body.get("file") else [])
+                state = self.assign(files, body.get("code"))
+            elif action == "pick":
+                state = self.pick(body["code"], body["file"])
+            elif action == "prompt":
+                state = self.set_prompt(body["code"], body.get("prompt", ""))
+            elif action == "rescan":
+                state = self.scan()
+            else:
+                state = self.change_structure(action, body)
+            if "_base" not in body:
+                return state
+            if action == "rescan" or not previous or previous["revision"] != body["_base"]:
+                previous = None
+            return compact_state(state, previous)
 
     def _set_images(self, files, code, source="manual", pick=False):
         data, raw = self._read_story()
@@ -685,31 +780,37 @@ class Store:
                     target["selected"] = record["id"]
             elif record:
                 data["unassigned"].append(record)
+        if self.index is not None:
+            self._index_images(files)
         self._commit_structure(data, raw)
+        return self._publish(data) if self.index is not None else self.scan()
 
     def assign(self, files, code):
         with self.lock:
-            self._set_images(files, code)
-            return self.scan()
+            return self._set_images(files, code)
 
     def pick(self, code, file):
         with self.lock:
-            self._set_images([file], code, pick=True)
-            return self.scan()
+            return self._set_images([file], code, pick=True)
 
     def _read_story(self):
-        data, raw, digest = story_files.read(self.story_path)
+        data, raw, digest = story_files.read(self.story_path, self.documents)
         if self.story_hash and digest != self.story_hash:
+            self.payload = None
             raise StoryChanged("故事文件已被外部修改，请重新扫描")
         return structure.validate(data), raw
 
     def _commit_structure(self, data, raw):
         structure.validate(data)
+
+        def check_version():
+            if raw != self.documents.raw or not self.documents.unchanged(self.story_path):
+                raise StoryChanged("故事文件已被外部修改，请重新扫描")
+
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         backup = self.backup_dir / f"structure-{time.time_ns()}.json"
         backup.write_bytes(raw)
-        story_files.write(self.story_path, data)
-        self.story_hash = story_files.read(self.story_path)[2]
+        self.story_hash = story_files.write(self.story_path, data, self.documents, check_version)
         self.payload = None
         self.touch_meta()
         return backup
@@ -766,9 +867,13 @@ class Store:
                         not isinstance(link, str) or link not in valid for link in links):
                     raise ValueError("无效的锚点链接")
                 structure.find_shot(data, new_code or code)[1]["anchor_links"] = list(dict.fromkeys(links))
+            previous = self.payload
             backup = self._commit_structure(data, raw)
-            state = self.scan()
-            state["backup"] = str(backup)
+            if previous and action in ("move-shot", "move-act", "update-act"):
+                state = self._publish_order(data, previous)
+            else:
+                state = self._publish(data) if self.index is not None else self.scan()
+            state = dict(state, backup=str(backup))
             if new_code is not None:
                 state["new_code"] = new_code
             return state
@@ -1768,7 +1873,7 @@ class Library:
                  width: int | None = None, height: int | None = None,
                  profile: str | None = None) -> dict:
         store = self.get(sid)
-        payload = store.scan()
+        payload = store.get()
         shot = next((s for s in payload["shots"] if s["code"] == code), None)
         if shot is None:
             raise ValueError(f"镜头不存在：{code}")
@@ -1821,7 +1926,7 @@ class Library:
                        profile: str | None = None) -> dict:
         """一次提交多个镜头。"""
         store = self.get(sid)
-        payload = store.scan()
+        payload = store.get()
         by_code = {s["code"]: s for s in payload["shots"]}
         if isinstance(codes, str):
             codes = [codes]
@@ -2087,6 +2192,8 @@ class Library:
                         name = self._save_generated(store, job["code"], run_seed, data, image.get("filename"))
                         if any(s["code"] == job["code"] for s in store.get()["shots"]):
                             store._set_images([name], job["code"], "auto")
+                        else:
+                            store._index_images([name])
                     offset += 1
                     with self.jobs_lock:
                         job["files"].append(name)
@@ -2096,7 +2203,7 @@ class Library:
                     job["completed_runs"] = len(job["prompt_ids"])
                     self._persist_jobs_locked(store.id)
 
-            payload = store.scan()
+            payload = store.get()
             shot_now = next((s for s in payload["shots"] if s["code"] == job["code"]), None)
             matched = {i["file"] for i in (shot_now or {}).get("images") or []}
             if job["files"] and not (set(job["files"]) & matched):
@@ -2129,7 +2236,7 @@ class Library:
             "app": "story-picker",
             "library": str(self.root),
             "default_story": self.default_story,
-            "stories": [s["id"] for s in self.list()],
+            "stories": [s["id"] for s in self.list(compact=True)],
         }
 
     def _save_config(self):
@@ -2199,17 +2306,23 @@ class Library:
             pass
         images = 0
         try:
-            images = sum(1 for p in images_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
+            with os.scandir(images_dir) as files:
+                images = sum(1 for p in files if p.is_file() and Path(p.name).suffix.lower() in IMAGE_EXTS)
         except Exception:
             pass
         return {"shots": shots, "images": images, "picked": picked, "anchors": anchors}
 
-    def list(self) -> list[dict]:
+    def list(self, compact=False) -> list[dict]:
         out = []
         for sid in self._story_ids():
             try:
                 meta = self._load_meta(sid)
-                stats = self._light_stats(sid)
+                if compact:
+                    manifest = _load_json(self.story_dir(sid) / "structure.json", {})
+                    stats = {"shots": sum(len(a["shots"]) for a in manifest.get("acts", [])),
+                             "anchors": len(manifest.get("anchors", []))}
+                else:
+                    stats = self._light_stats(sid)
             except Exception:
                 continue
             out.append(
@@ -2510,7 +2623,10 @@ class Library:
             meta["updated_at"] = _now()
             _write_json(self.story_dir(sid) / "story.json", meta)
             if sid in self.stores:
-                self.stores[sid].meta = meta
+                store = self.stores[sid]
+                with store.lock:
+                    store.meta = meta
+                    store.payload = None
             return meta
 
     def archive(self, sid: str) -> dict:
@@ -2668,7 +2784,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({
                 "library": str(library.root),
                 "default_story": library.default_story,
-                "stories": library.list(),
+                "stories": library.list(compact="compact" in qs),
             })
 
         if path == "/api/comfy":
@@ -2696,7 +2812,18 @@ class Handler(BaseHTTPRequestHandler):
             if sub in ("", "/"):
                 return self._json({**store.meta, "stats": library._light_stats(sid), "paths": store.paths()})
             if sub == "/state":
-                return self._json(store.get())
+                state = store.get(check_images=True)
+                if qs.get("known") == [state["revision"]]:
+                    return self._json({"unchanged": True})
+                return self._json(compact_state(state) if "compact" in qs else state)
+            if sub == "/image-details":
+                with store.lock:
+                    if store.payload is None:
+                        store.get()
+                    img = store.details.get((qs.get("file") or [""])[0])
+                    if not img:
+                        return self._json({"error": "图片不存在"}, 404)
+                    return self._json({"generation": img["generation"], "embedded": img["embedded"]})
             if sub == "/comic":
                 return self._json(comic.request(store, "load", {}, _write_json))
             if sub == "/jobs":
@@ -2801,18 +2928,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(comic.request(store, sub.split("/")[-1], body, _write_json))
             if sub == "/comic/reveal":
                 return self._json(self._reveal(store.exports_root / "comic"))
-            if sub == "/assign":
-                files = body.get("files") or ([body["file"]] if body.get("file") else [])
-                return self._json(store.assign(files, body.get("code")))
-            if sub == "/pick":
-                return self._json(store.pick(body["code"], body["file"]))
-            if sub == "/prompt":
-                return self._json(store.set_prompt(body["code"], body.get("prompt", "")))
-            if sub in {"/add-shot", "/update-shot", "/move-shot", "/delete-shot",
+            if sub in {"/assign", "/pick", "/prompt", "/rescan",
+                       "/add-shot", "/update-shot", "/move-shot", "/delete-shot",
                        "/add-act", "/update-act", "/move-act", "/delete-act"}:
-                return self._json(store.change_structure(sub[1:], body))
-            if sub == "/rescan":
-                return self._json(store.scan())
+                return self._json(store.edit(sub[1:], body))
             if sub == "/lettering":
                 return self._json(store.save_lettering(body["items"], body["revision"],
                                                       file=body.get("file"), code=body.get("code")))
@@ -2985,23 +3104,18 @@ def main():
             webbrowser.open(existing + "/")
         return
 
-    stories = library.list()
+    stories = library.list(compact=True)
     print(f"故事库：{library.root}")
     print(f"共 {len(stories)} 个故事：" + "、".join(s["id"] for s in stories))
 
     if library.default_story and any(s["id"] == library.default_story for s in stories):
-        try:
-            store = library.get(library.default_story)
-            t0 = time.time()
-            payload = store.scan()
-            st = payload["stats"]
-            print(
-                f"默认故事 {store.id}：{st['shots']} 镜 / {st['images']} 图，"
-                f"已定稿 {st['picked']}（{time.time()-t0:.1f}s）"
-            )
-            threading.Thread(target=pregenerate_thumbs, args=(store,), daemon=True).start()
-        except Exception as e:
-            print(f"默认故事扫描失败：{e}")
+        def warm_default():
+            try:
+                pregenerate_thumbs(library.get(library.default_story))
+            except Exception as e:
+                print(f"默认故事预加载失败：{e}")
+
+        threading.Thread(target=warm_default, daemon=True).start()
 
     httpd = None
     for port in range(start_port, start_port + 10):
@@ -3018,7 +3132,7 @@ def main():
     print(f"Story Picker 已启动: {url}")
     print("按 Ctrl+C 停止。")
     if not args.no_open:
-        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
